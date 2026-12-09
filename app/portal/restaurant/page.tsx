@@ -373,7 +373,7 @@ export default function RestaurantPortal() {
             <button
               className="primary wide"
               onClick={() => {
-                advanceOrder(rejecting, 'reject');
+                advanceOrder(rejecting, 'reject', { reason: rejectReason });
                 setRejecting(null);
               }}
             >

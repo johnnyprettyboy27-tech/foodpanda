@@ -100,6 +100,7 @@ export type Order = {
   etaMinutes: number;
   rejectionReason?: string;
   reviewed?: boolean;
+  refunded?: boolean;
 };
 
 export type DeliveryTaskStatus = 'open' | 'accepted' | 'picked_up' | 'out_for_delivery' | 'delivered';

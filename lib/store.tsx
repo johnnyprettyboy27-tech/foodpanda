@@ -118,7 +118,7 @@ type Actions = {
     pricing: Order['pricing'];
     etaMinutes: number;
   }) => Order;
-  advanceOrder: (orderId: string, action: AdvanceAction) => void;
+  advanceOrder: (orderId: string, action: AdvanceAction, options?: { reason?: string }) => void;
   addReview: (restaurantId: string, rating: number, text: string) => void;
   saveAddress: (address: SavedAddress) => void;
   removeAddress: (id: string) => void;
@@ -143,7 +143,8 @@ export type AdvanceAction =
   | 'out_for_delivery'
   | 'deliver'
   | 'collect'
-  | 'cancel';
+  | 'cancel'
+  | 'refund';
 
 type ContextValue = MarketplaceState & { hydrated: boolean } & Actions & {
   partners: typeof deliveryPartners;
@@ -294,14 +295,31 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     return createdOrder;
   }, []);
 
-  const advanceOrder = useCallback<Actions['advanceOrder']>((orderId, action) => {
+  const advanceOrder = useCallback<Actions['advanceOrder']>((orderId, action, options) => {
     setState((prev) => {
       const order = prev.orders.find((o) => o.id === orderId);
       if (!order) return prev;
       const now = new Date().toISOString();
+
+      // Refunds don't change the lifecycle status; they flag the order and log.
+      if (action === 'refund') {
+        if (order.refunded || !['delivered', 'cancelled'].includes(order.status)) return prev;
+        return {
+          ...prev,
+          orders: prev.orders.map((o) => (o.id === orderId ? { ...o, refunded: true } : o)),
+          audit: logEvent(
+            prev,
+            'admin',
+            'Refund issued',
+            `${orderId} · ${order.restaurantName} · $${order.pricing.total.toFixed(2)}`,
+          ),
+        };
+      }
+
       let status: OrderStatus = order.status;
       let note: string | undefined;
       let rejectionReason: string | undefined;
+      let refunded = order.refunded;
       let courier = order.courier;
       let tasks = prev.tasks;
       let actor: AuditEvent['actor'] = 'restaurant';
@@ -328,8 +346,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           break;
         case 'reject':
           if (['placed', 'confirmed', 'accepted'].includes(order.status)) {
-            push('cancelled', 'Restaurant rejected the order: item unavailable');
-            rejectionReason = 'Item unavailable';
+            const reason = options?.reason ?? 'Item unavailable';
+            push('cancelled', `Restaurant rejected the order: ${reason}`);
+            rejectionReason = reason;
+            if (order.payment.method !== 'cod') refunded = true;
             auditLabel = 'Order rejected';
           }
           break;
@@ -411,6 +431,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         case 'cancel':
           if (['placed', 'confirmed', 'accepted'].includes(order.status)) {
             push('cancelled', 'Cancelled by customer');
+            if (order.payment.method !== 'cod') refunded = true;
             actor = 'customer';
             auditLabel = 'Order cancelled';
           }
@@ -425,6 +446,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           ? {
               ...o,
               status,
+              refunded,
               rejectionReason: rejectionReason ?? o.rejectionReason,
               courier: courier ?? o.courier,
               timeline: [...o.timeline, { status, at: now, note }],

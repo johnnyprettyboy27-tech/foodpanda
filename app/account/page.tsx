@@ -14,6 +14,7 @@ import {
   TicketPercent,
   Trash2,
   User,
+  X,
 } from 'lucide-react';
 import { useMarketplace } from '../../lib/store';
 import { SiteFooter, SiteHeader } from '../../components/site';
@@ -42,6 +43,7 @@ export default function AccountPage() {
     hydrated,
   } = useMarketplace();
   const [tab, setTab] = useState<Tab>('Orders');
+  const [notice, setNotice] = useState('');
   const [reviewFor, setReviewFor] = useState<string | null>(null);
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewText, setReviewText] = useState('');
@@ -106,6 +108,7 @@ export default function AccountPage() {
                       <small>
                         {order.id} · {formatDateTime(order.createdAt)} ·{' '}
                         {order.lines.reduce((s, l) => s + l.quantity, 0)} items · {money(order.pricing.total)}
+                        {order.refunded ? ' · Refunded' : ''}
                       </small>
                       <p className="order-items">
                         {order.lines.map((l) => `${l.quantity}× ${l.name}`).join(' · ')}
@@ -191,7 +194,10 @@ export default function AccountPage() {
               <div className="card-soft">
                 <h3 className="card-title-row">Account security</h3>
                 <p className="fine-print">Password and session management arrive with real authentication. Demo only.</p>
-                <button className="secondary-btn" onClick={() => alert('Password change is simulated in this demo.')}>
+                <button
+                  className="secondary-btn"
+                  onClick={() => setNotice('Password change is simulated in this demo — real accounts use managed authentication.')}
+                >
                   Change password
                 </button>
               </div>
@@ -390,6 +396,20 @@ export default function AccountPage() {
         </div>
       </main>
       <SiteFooter />
+      {notice && (
+        <div className="overlay notice-overlay" onMouseDown={() => setNotice('')}>
+          <div className="modal small-modal" onMouseDown={(e) => e.stopPropagation()}>
+            <button className="close" onClick={() => setNotice('')} aria-label="Close">
+              <X />
+            </button>
+            <h2>Good to know</h2>
+            <p>{notice}</p>
+            <button className="primary wide" onClick={() => setNotice('')}>
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
     </>
   );
 }

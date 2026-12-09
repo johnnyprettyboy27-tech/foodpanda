@@ -136,15 +136,17 @@ export default function AdminPortal() {
                       <StatusChip status={o.status} />
                     </td>
                     <td>
-                      {['placed', 'confirmed', 'accepted', 'preparing', 'ready', 'assigned', 'picked_up', 'out_for_delivery'].includes(
+                      {o.refunded ? (
+                        <span className="st-chip st-delivered">Refunded</span>
+                      ) : ['placed', 'confirmed', 'accepted', 'preparing', 'ready', 'assigned', 'picked_up', 'out_for_delivery'].includes(
                         o.status,
                       ) ? (
                         <button className="clear danger" onClick={() => advanceOrder(o.id, 'cancel')}>
                           Cancel &amp; refund
                         </button>
-                      ) : o.status === 'delivered' ? (
-                        <button className="clear" onClick={() => advanceOrder(o.id, 'deliver')}>
-                          Refund
+                      ) : ['delivered', 'cancelled'].includes(o.status) ? (
+                        <button className="clear" onClick={() => advanceOrder(o.id, 'refund')}>
+                          Issue refund
                         </button>
                       ) : (
                         <span className="fine-print">—</span>
