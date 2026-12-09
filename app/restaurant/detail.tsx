@@ -323,7 +323,9 @@ function ItemModal({
   const selectedOptions = (dish.optionGroups ?? []).flatMap((g) =>
     (choices[g.id] ?? []).map((choiceId) => {
       const choice = g.choices.find((c) => c.id === choiceId);
-      return choice ? { groupName: g.name, choiceName: choice.name, price: choice.price } : null;
+      return choice
+        ? { groupName: g.name, choiceName: choice.name, price: choice.price, groupId: g.id, choiceId: choice.id }
+        : null;
     }),
   ).filter(Boolean) as { groupName: string; choiceName: string; price: number }[];
 

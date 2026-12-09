@@ -30,7 +30,17 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000. Copy `.env.example` to `.env.local` and set the Supabase project URL and **publishable/anon** key to read the public catalog. Without a configured or reachable database, the app falls back to sample data. Apply `supabase/migrations/202612080001_catalog.sql` and `supabase/migrations/202612090001_marketplace.sql` to an empty Supabase project first, then optionally run `supabase/seed.sql` once to populate illustrative catalog data. The public catalog uses row-level security and only grants reads of active records. Do not expose the service-role key.
+Open http://localhost:3000. Copy `.env.example` to `.env.local` and set the Supabase project URL and **publishable/anon** key to read the public catalog. Without a configured or reachable database, the app falls back to sample data. Apply `supabase/migrations/202612080001_catalog.sql`, `supabase/migrations/202612090001_marketplace.sql` and `supabase/migrations/202612090002_auth_payments.sql` to an empty Supabase project first, then optionally run `supabase/seed.sql` once to populate illustrative catalog data. The public catalog uses row-level security and only grants reads of active records. Do not expose the service-role key.
+
+## Authentication & payments
+
+Real auth and payments are wired end-to-end and **degrade gracefully** when a service is not configured:
+
+- **Auth** (`/login`, `/signup`): Supabase Auth email/password with cookie sessions refreshed by `middleware.ts`. Checkout requires sign-in when Supabase is configured. Profiles are auto-created by a `auth.users` trigger.
+- **Payments**: `POST /api/orders` re-prices the cart **server-side** (the client totals are never trusted) and, when `STRIPE_SECRET_KEY` is set, creates a Stripe Checkout session (SGD) that redirects the customer to the hosted payment page. `POST /api/webhooks/stripe` verifies the signed webhook and marks the order `paid`/`confirmed` (or `failed`/`cancelled` on session expiry). Order history is stored in Supabase with per-customer RLS.
+- **Demo fallback**: without Stripe keys the flow is a clearly-labelled simulated payment; without Supabase the whole app runs on local sample data.
+
+Environment variables (see `.env.example`): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` (server-only), `STRIPE_SECRET_KEY`, `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`. In Stripe, point a webhook endpoint at `https://<your-domain>/api/webhooks/stripe` with the `checkout.session.completed`, `checkout.session.expired` and `charge.refunded` events.
 
 ## Demo state
 
@@ -38,11 +48,11 @@ Bag, orders, portal edits and reviews are stored in your browser's local storage
 
 ## Scope and safety
 
-This is a working marketplace prototype, **not a production MVP**. Data, offers, delivery times and fees are examples. Sign-in/auth, real payment processing (Stripe / regional gateways), GPS map tracking, push/email/SMS notifications and server-side order writes are not implemented — the Supabase schema in `supabase/migrations/` models the production data layer and RLS, with writes reserved for a backend service. Production use needs server-side pricing and validation, transactional orders, payment verification, staff isolation (restaurant staff and courier roles), monitoring, and security review.
+This is a working marketplace prototype, **not a production MVP**. Data, offers, delivery times and fees are examples. Real customer authentication (Supabase Auth) and real payments (Stripe Checkout + webhook verification) are implemented and activate when the environment keys below are set. GPS map tracking, push/email/SMS notifications and multi-staff logins are not implemented. Production use needs transactional order writes, staff isolation (restaurant staff and courier roles), monitoring, and security review.
 
 ## Tech stack
 
-Next.js 15 (App Router) · React 19 · TypeScript · Lucide icons · Supabase Postgres (catalog + marketplace schema) · Deployable to Vercel (`vercel.json`).
+Next.js 15 (App Router) · React 19 · TypeScript · Lucide icons · Supabase Postgres (catalog + marketplace schema) · Supabase Auth (email/password, cookie sessions via `@supabase/ssr`) · Stripe Checkout (hosted, verified by webhook) · Deployable to Vercel (`vercel.json`).
 
 ## Deploy
 

@@ -49,7 +49,7 @@ export type CartLine = {
   image?: string;
   quantity: number;
   unitPrice: number;
-  options: { groupName: string; choiceName: string; price: number }[];
+  options: { groupName: string; choiceName: string; price: number; groupId?: string; choiceId?: string }[];
   note?: string;
 };
 
@@ -101,6 +101,10 @@ export type Order = {
   rejectionReason?: string;
   reviewed?: boolean;
   refunded?: boolean;
+  /** Persisted server-side (Supabase) — status changes sync over the API. */
+  remote?: boolean;
+  paymentStatus?: string;
+  paidAt?: string;
 };
 
 export type DeliveryTaskStatus = 'open' | 'accepted' | 'picked_up' | 'out_for_delivery' | 'delivered';

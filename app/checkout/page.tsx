@@ -1,20 +1,38 @@
 'use client';
 // Checkout — delivery information, delivery options, payment methods, order
 // summary and explicit confirmation before payment (design doc §3.6).
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ArrowRight, Bike, Check, CreditCard, Loader2, MapPin, Store, Wallet, Banknote, CalendarClock } from 'lucide-react';
 import { useMarketplace } from '../../lib/store';
 import { SiteFooter, SiteHeader } from '../../components/site';
 import { computePricing, money } from '../../lib/format';
 import { restaurants as demoRestaurants } from '../../lib/data';
+import { createSupabaseBrowserClient } from '../../lib/supabase/client';
+import { stripePublishableKey, supabaseConfigured } from '../../lib/supabase/config';
+
+const paymentsReal = Boolean(stripePublishableKey);
 
 type DeliveryOption = 'standard' | 'scheduled' | 'pickup';
 type PaymentMethod = 'card' | 'wallet' | 'cod';
 
 export default function CheckoutPage() {
   const router = useRouter();
-  const { cart, coupons, couponCode, addresses, profile, settings, placeOrder, hydrated } = useMarketplace();
+  const { cart, coupons, couponCode, addresses, profile, settings, placeOrder, importOrder, clearCart, hydrated } =
+    useMarketplace();
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  const [canceled, setCanceled] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('canceled')) setCanceled(true);
+    const supabase = createSupabaseBrowserClient();
+    if (!supabase) {
+      setSignedIn(false);
+      return;
+    }
+    supabase.auth.getUser().then(({ data }) => setSignedIn(Boolean(data.user)));
+  }, []);
 
   const restaurantId = cart[0]?.restaurantId;
   const restaurant = demoRestaurants.find((r) => r.id === restaurantId);
@@ -60,10 +78,57 @@ export default function CheckoutPage() {
     (!address.trim() && option !== 'pickup') ||
     (method === 'card' && (!cardNumber.trim() || !cardName.trim() || !cardExpiry.trim() || !cardCvc.trim()));
 
-  const placeIt = () => {
+  const placeIt = async () => {
     setProcessing(true);
-    // Simulated payment authorization delay.
-    setTimeout(() => {
+    const recipient = {
+      name: recipientName.trim(),
+      phone: phone.trim(),
+      address: option === 'pickup' ? (restaurant?.address ?? 'Pickup at restaurant') : address.trim(),
+      building: option === 'pickup' ? '' : building.trim(),
+      instructions: option === 'pickup' ? '' : instructions.trim(),
+    };
+    // Real path: server re-prices the order and (when configured) redirects to
+    // Stripe Checkout. Falls back to the local simulated flow if unreachable.
+    try {
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          restaurantId,
+          items: cart.map((line) => ({
+            itemId: line.itemId,
+            quantity: line.quantity,
+            note: line.note,
+            optionSelections: line.options.map((o) => ({
+              groupId: o.groupId,
+              groupName: o.groupName,
+              choiceId: o.choiceId,
+              choiceName: o.choiceName,
+            })),
+          })),
+          mode,
+          deliveryOption: option,
+          scheduledFor: option === 'scheduled' ? new Date(scheduledFor).toISOString() : undefined,
+          recipient,
+          paymentMethod: method,
+          couponCode: couponCode || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.url) {
+        window.location.href = data.url;
+        return;
+      }
+      if (res.ok && data.order) {
+        importOrder(data.order);
+        clearCart();
+        router.push(`/order/${data.order.id}`);
+        return;
+      }
+      throw new Error(data.error ?? 'Order service unavailable');
+    } catch {
+      // Simulated payment authorization delay (local demo fallback).
+      await new Promise((resolve) => setTimeout(resolve, 900));
       const order = placeOrder({
         restaurantId: restaurantId ?? '1',
         restaurantName: cart[0]?.restaurantName ?? restaurant?.name ?? 'Restaurant',
@@ -71,22 +136,13 @@ export default function CheckoutPage() {
         mode,
         deliveryOption: option,
         scheduledFor: option === 'scheduled' ? new Date(scheduledFor).toISOString() : undefined,
-        recipient: {
-          name: recipientName.trim(),
-          phone: phone.trim(),
-          address: option === 'pickup' ? (restaurant?.address ?? 'Pickup at restaurant') : address.trim(),
-          building: option === 'pickup' ? '' : building.trim(),
-          instructions: option === 'pickup' ? '' : instructions.trim(),
-        },
-        payment: {
-          method,
-          label: paymentLabel,
-        },
+        recipient,
+        payment: { method, label: paymentLabel },
         pricing,
         etaMinutes,
       });
       router.push(`/order/${order.id}`);
-    }, 1300);
+    }
   };
 
   if (!hydrated) {
@@ -134,10 +190,17 @@ export default function CheckoutPage() {
             <div className="overline">ALMOST THERE</div>
             <h1>Checkout</h1>
             <p>
-              Review your details, choose how you want your food, then confirm to place the order. No real payment is
-              processed in this demo.
+              Review your details, choose how you want your food, then confirm to place the order.
+              {paymentsReal
+                ? ' Card and wallet payments are processed securely by Stripe.'
+                : ' Payments are simulated in this demo.'}
             </p>
           </section>
+          {canceled && (
+            <div className="warn-banner">
+              Payment was canceled at Stripe — your bag is saved and nothing was charged. Try again when ready.
+            </div>
+          )}
 
           <div className="checkout-layout">
             <div className="checkout-main">
@@ -317,10 +380,22 @@ export default function CheckoutPage() {
                 <b>{money(pricing.total)}</b>
               </div>
               {!isOpen && <p className="coupon-bad">This restaurant is currently closed — ordering is paused.</p>}
-              <button className="primary wide" disabled={missing || !isOpen} onClick={() => setConfirmOpen(true)}>
-                Review &amp; place order <ArrowRight size={17} />
-              </button>
+              {supabaseConfigured && signedIn === false ? (
+                <div className="signin-gate">
+                  <p>Sign in to place your order — your history and tracking live in your account.</p>
+                  <a className="primary wide" href="/login?next=/checkout">
+                    Log in / Create account <ArrowRight size={16} />
+                  </a>
+                </div>
+              ) : (
+                <button className="primary wide" disabled={missing || !isOpen} onClick={() => setConfirmOpen(true)}>
+                  Review &amp; place order <ArrowRight size={17} />
+                </button>
+              )}
               {missing && <p className="fine-print">Complete the required fields above to continue.</p>}
+              {paymentsReal && method !== 'cod' && (
+                <p className="fine-print">Card and wallet payments are processed securely by Stripe.</p>
+              )}
             </aside>
           </div>
         </div>
@@ -344,12 +419,15 @@ export default function CheckoutPage() {
                 <h2>Confirm your order</h2>
                 <p>
                   You&apos;re about to order from <b>{cart[0]?.restaurantName}</b> for{' '}
-                  <b>{money(pricing.total)}</b> via {paymentLabel}.
+                  <b>{money(pricing.total)}</b>
+                  {paymentsReal && method !== 'cod'
+                    ? " — you'll complete payment securely on Stripe's checkout page."
+                    : ` via ${paymentLabel}.`}
                   {option === 'pickup' ? ' You will collect it at the restaurant.' : ' It will be delivered to '}
                   {option !== 'pickup' && <b>{address}</b>}.
                 </p>
                 <button className="primary wide" onClick={placeIt}>
-                  Confirm &amp; pay {money(pricing.total)}
+                  {paymentsReal && method !== 'cod' ? 'Pay with Stripe' : 'Confirm & pay'} {money(pricing.total)}
                 </button>
                 <button className="clear" onClick={() => setConfirmOpen(false)} disabled={processing}>
                   Keep reviewing
