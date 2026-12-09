@@ -556,7 +556,19 @@ export const DEFAULT_HOURS: RestaurantSettings['hours'] = [
   { day: 'Sunday', open: '11:00', close: '21:00' },
 ];
 
+// UI metadata layer (categories, popular flags, customization groups) keyed by
+// restaurant + item name. The catalog DB stores core fields; when its items
+// match the demo pack we decorate them with this metadata for richer pages.
+const demoMenuMeta = new Map<string, { category: string; popular?: boolean; optionGroups?: MenuItem['optionGroups'] }>(
+  restaurants.flatMap((r) =>
+    r.menu.map((m) => [`${r.name}::${m.name}`, { category: m.category, popular: m.popular, optionGroups: m.optionGroups }] as const),
+  ),
+);
+
 // Convert raw rows (Supabase `restaurants` table or legacy demo shapes) into the app model.
+// Items missing from a database row are completed from the demo pack so the
+// browsing experience stays consistent whether the catalog comes from the
+// database or the built-in sample data (demo rows are left untouched).
 export function normalizeRestaurant(raw: Record<string, unknown>): Restaurant {
   const menuRaw = Array.isArray(raw.menu) ? (raw.menu as Record<string, unknown>[]) : [];
   const feeText = String(raw.fee ?? raw.feeText ?? '');
@@ -580,17 +592,26 @@ export function normalizeRestaurant(raw: Record<string, unknown>): Restaurant {
     hours: raw.hours ? String(raw.hours) : 'Daily · 11:00 – 22:00',
     address: raw.address ? String(raw.address) : 'Singapore',
     prepTimeMin: Number(raw.prepTimeMin ?? parseNumber(raw.time as string, 25)),
-    menu: menuRaw.map((m, i) => ({
-      id: String(m.id ?? slug(String(m.name ?? `item-${i}`))),
-      name: String(m.name ?? 'Item'),
-      description: String(m.description ?? ''),
-      price: Number(m.price ?? 0),
-      image: String(m.image ?? IMG.burger),
-      category: String(m.category ?? 'Menu'),
-      popular: Boolean(m.popular),
-      available: m.available === undefined ? true : Boolean(m.available),
-      optionGroups: (m.optionGroups as MenuItem['optionGroups']) ?? undefined,
-    })),
+    menu: (() => {
+      const normalized: MenuItem[] = menuRaw.map((m, i) => {
+        const meta = demoMenuMeta.get(`${String(raw.name ?? '')}::${String(m.name ?? '')}`);
+        return {
+          id: String(m.id ?? slug(String(m.name ?? `item-${i}`))),
+          name: String(m.name ?? 'Item'),
+          description: String(m.description ?? ''),
+          price: Number(m.price ?? 0),
+          image: String(m.image ?? IMG.burger),
+          category: String(m.category ?? meta?.category ?? 'Menu'),
+          popular: m.popular === undefined ? Boolean(meta?.popular) : Boolean(m.popular),
+          available: m.available === undefined ? true : Boolean(m.available),
+          optionGroups: (m.optionGroups as MenuItem['optionGroups']) ?? meta?.optionGroups,
+        };
+      });
+      const demo = restaurants.find((r) => r.name === String(raw.name ?? ''));
+      const have = new Set(normalized.map((m) => m.id));
+      const extras = (demo?.menu ?? []).filter((m) => !have.has(m.id));
+      return [...normalized, ...extras];
+    })(),
   };
 }
 
