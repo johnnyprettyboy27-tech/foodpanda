@@ -41,12 +41,12 @@ export default function OrderTracking({ orderId, remoteOrder }: { orderId: strin
   const [now, setNow] = useState(Date.now());
   const [notice, setNotice] = useState('');
   const [verifying, setVerifying] = useState(false);
+  const [canceling, setCanceling] = useState(false);
 
   // Hydrate the local demo state with the server-side order of record.
   useEffect(() => {
-    if (hydrated && remoteOrder && !orders.some((o) => o.id === remoteOrder.id)) {
-      importOrder(remoteOrder);
-    }
+    if (hydrated && remoteOrder) importOrder(remoteOrder);
+    // The server row is authoritative over persisted local demo state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hydrated, remoteOrder]);
 
@@ -138,8 +138,43 @@ export default function OrderTracking({ orderId, remoteOrder }: { orderId: strin
 
   const nextAction: AdvanceAction | null =
     order.status === 'ready' ? (order.mode === 'pickup' ? 'collect' : 'assign') : (NEXT_ACTION[order.status] ?? null);
-  const cancellable = ['placed', 'confirmed', 'accepted'].includes(order.status);
+  const hasCancelablePayment =
+    !order.remote || order.paymentStatus === 'simulated' || (order.payment.method === 'cod' && order.paymentStatus === 'pending');
+  const cancellable = ['placed', 'confirmed', 'accepted'].includes(order.status) && hasCancelablePayment;
   const active = !['delivered', 'cancelled'].includes(order.status);
+
+  const cancelOrder = async () => {
+    if (canceling) return;
+    setCanceling(true);
+    if (order.remote) {
+      try {
+        const response = await fetch(`/api/orders/${order.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'cancelled' }),
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          setCanceling(false);
+          setNotice(typeof result.error === 'string' ? result.error : 'Could not cancel this order.');
+          return;
+        }
+      } catch {
+        setCanceling(false);
+        setNotice('Order service is unavailable. Your order was not changed.');
+        return;
+      }
+    }
+
+    advanceOrder(
+      order.id,
+      'cancel',
+      order.remote ? { remoteCancellationConfirmed: true } : undefined,
+    );
+    const simulated = order.paymentStatus === 'simulated' || (!order.remote && order.payment.method !== 'cod');
+    setNotice(simulated ? 'Order cancelled. No real payment was taken, so no refund was issued.' : 'Order cancelled.');
+    setCanceling(false);
+  };
 
   const nextLabel: Record<string, string> = {
     confirm: 'Simulate payment confirmation',
@@ -176,6 +211,7 @@ export default function OrderTracking({ orderId, remoteOrder }: { orderId: strin
               <StatusChip status={order.status} />
               {verifying && <span className="st-chip st-placed">Verifying payment…</span>}
               {!verifying && order.paymentStatus === 'paid' && <span className="st-chip st-ready">Paid · Stripe</span>}
+              {!verifying && order.paymentStatus === 'refunded' && <span className="st-chip st-delivered">Refunded</span>}
               {!verifying && order.paymentStatus === 'simulated' && (
                 <span className="st-chip st-placed">Simulated payment</span>
               )}
@@ -211,16 +247,18 @@ export default function OrderTracking({ orderId, remoteOrder }: { orderId: strin
               <div className="card-soft">
                 <h3 className="card-title-row">Order status</h3>
                 <OrderTimeline entries={order.timeline} mode={order.mode} />
-                {active && nextAction && (
+                {active && nextAction && !order.remote && (
                   <button className="demo-advance" onClick={() => advanceOrder(order.id, nextAction)}>
                     <Play size={15} /> {nextLabel[nextAction] ?? 'Simulate next update'}
                   </button>
                 )}
                 <p className="fine-print">
-                  In this demo the restaurant, courier and customer steps are simulated. Open the{' '}
-                  <Link href="/portal/restaurant">restaurant portal</Link> or{' '}
-                  <Link href="/portal/delivery">delivery app</Link> in another tab to drive the same order from the other
-                  side — updates sync live.
+                  {order.remote
+                    ? 'This server-backed order is read-only here apart from eligible customer cancellation; staff updates require authenticated staff APIs.'
+                    : <>In this demo the restaurant, courier and customer steps are simulated. Open the{' '}
+                        <Link href="/portal/restaurant">restaurant portal</Link> or{' '}
+                        <Link href="/portal/delivery">delivery app</Link> in another tab to drive the same order from the other
+                        side — updates sync live.</>}
                 </p>
               </div>
 
@@ -331,12 +369,10 @@ export default function OrderTracking({ orderId, remoteOrder }: { orderId: strin
               {cancellable && (
                 <button
                   className="clear danger"
-                  onClick={() => {
-                    advanceOrder(order.id, 'cancel');
-                    setNotice('Order cancelled. Any simulated payment is marked as refunded.');
-                  }}
+                  disabled={canceling}
+                  onClick={() => void cancelOrder()}
                 >
-                  <X size={15} /> Cancel order
+                  <X size={15} /> {canceling ? 'Cancelling…' : 'Cancel order'}
                 </button>
               )}
               <button className="clear" onClick={() => setNotice('Support chat is simulated in this demo. We typically reply within 2 minutes.')}>

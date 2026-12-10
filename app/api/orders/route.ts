@@ -2,15 +2,16 @@
 // POST: re-prices the cart server-side, persists the order (service role) and
 //       creates a Stripe Checkout session when payments are configured.
 // GET:  lists the signed-in customer's orders.
+import { randomUUID } from 'node:crypto';
 import { NextResponse, type NextRequest } from 'next/server';
-import { getRestaurants } from '../../../lib/catalog';
+import { normalizeRestaurant, coupons as demoCoupons } from '../../../lib/data';
 import { computePricing } from '../../../lib/format';
 import { getSessionUser, mapOrderRow } from '../../../lib/auth';
 import { createSupabaseAdminClient } from '../../../lib/supabase/admin';
-import { supabaseConfigured } from '../../../lib/supabase/config';
+import { supabaseConfigured } from '../../../lib/supabase/public-config';
 import { getStripe } from '../../../lib/stripe';
-import { coupons as demoCoupons } from '../../../lib/data';
-import type { Coupon, Order, OrderStatus } from '../../../lib/types';
+import { getCheckoutOrigin } from '../../../lib/checkout';
+import type { CartLine, Coupon, Order, OrderStatus, Restaurant } from '../../../lib/types';
 
 export const runtime = 'nodejs';
 
@@ -33,112 +34,227 @@ type CheckoutBody = {
 };
 
 function newOrderId() {
-  return `GF-${Math.random().toString(36).slice(2, 9).toUpperCase()}`;
+  return `GF-${randomUUID().replaceAll('-', '').toUpperCase()}`;
 }
 
 const PAYMENT_METHODS = new Set(['card', 'wallet', 'cod']);
 const MODES = new Set(['delivery', 'pickup']);
 const DELIVERY_OPTIONS = new Set(['standard', 'scheduled', 'pickup']);
+const MAX_ORDER_LINES = 40;
+const MAX_OPTION_SELECTIONS = 20;
+const RESTAURANT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class InvalidOrderError extends Error {}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function cleanText(value: unknown, max: number): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
+}
+
+function buildLine(restaurant: Restaurant, raw: unknown): CartLine {
+  if (!isRecord(raw)) throw new InvalidOrderError('Invalid order item.');
+
+  const itemId = cleanText(raw.itemId, 120);
+  const quantity = Number(raw.quantity);
+  if (!itemId || !Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+    throw new InvalidOrderError('Invalid order item.');
+  }
+
+  const dish = restaurant.menu.find((menuItem) => menuItem.id === itemId);
+  if (!dish || dish.available === false) throw new InvalidOrderError('An item in your bag is unavailable.');
+
+  const rawSelections = raw.optionSelections === undefined ? [] : raw.optionSelections;
+  if (!Array.isArray(rawSelections) || rawSelections.length > MAX_OPTION_SELECTIONS) {
+    throw new InvalidOrderError('Invalid item options.');
+  }
+
+  const selectionsByGroup = new Map<string, Set<string>>();
+  const options: CartLine['options'] = [];
+  for (const rawSelection of rawSelections) {
+    if (!isRecord(rawSelection)) throw new InvalidOrderError('Invalid item options.');
+
+    const groupId = cleanText(rawSelection.groupId, 120);
+    const groupName = cleanText(rawSelection.groupName, 120);
+    const group = (dish.optionGroups ?? []).find((candidate) =>
+      groupId ? candidate.id === groupId : Boolean(groupName) && candidate.name === groupName,
+    );
+    const choiceId = cleanText(rawSelection.choiceId, 120);
+    const choiceName = cleanText(rawSelection.choiceName, 120);
+    const choice = group?.choices.find((candidate) =>
+      choiceId ? candidate.id === choiceId : Boolean(choiceName) && candidate.name === choiceName,
+    );
+    if (!group || !choice) throw new InvalidOrderError('Invalid item options.');
+
+    const chosen = selectionsByGroup.get(group.id) ?? new Set<string>();
+    if (chosen.has(choice.id) || (group.type === 'single' && chosen.size > 0)) {
+      throw new InvalidOrderError('A choice was selected more than once.');
+    }
+    chosen.add(choice.id);
+    selectionsByGroup.set(group.id, chosen);
+    options.push({
+      groupId: group.id,
+      groupName: group.name,
+      choiceId: choice.id,
+      choiceName: choice.name,
+      price: Number(choice.price) || 0,
+    });
+  }
+
+  for (const group of dish.optionGroups ?? []) {
+    if (group.required && !selectionsByGroup.get(group.id)?.size) {
+      throw new InvalidOrderError(`Choose an option for ${group.name}.`);
+    }
+  }
+
+  const unitPrice = Number(dish.price) + options.reduce((sum, option) => sum + option.price, 0);
+  if (!Number.isFinite(unitPrice) || unitPrice < 0) throw new InvalidOrderError('Invalid item price.');
+
+  return {
+    lineId: `line-${randomUUID()}`,
+    restaurantId: restaurant.id,
+    restaurantName: restaurant.name,
+    itemId: dish.id,
+    name: dish.name,
+    image: dish.image,
+    quantity,
+    unitPrice: Math.round(unitPrice * 100) / 100,
+    options,
+    note: cleanText(raw.note, 300) || undefined,
+  };
 }
 
 async function resolveCoupons(): Promise<Coupon[]> {
   const admin = createSupabaseAdminClient();
   if (!admin) return demoCoupons;
   try {
-    const { data } = await admin.from('coupons').select('*');
-    if (!Array.isArray(data) || !data.length) return demoCoupons;
-    return data.map((c) => ({
-      code: c.code as string,
-      type: c.discount_type as Coupon['type'],
-      value: Number(c.value ?? 0),
-      minSubtotal: Number(c.min_subtotal ?? 0),
-      maxDiscount: c.max_discount == null ? undefined : Number(c.max_discount),
-      description: (c.description as string) ?? '',
-      active: Boolean(c.is_active),
-    }));
+    const { data, error } = await admin
+      .from('coupons')
+      .select('code, discount_type, value, min_subtotal, max_discount, description, is_active, starts_at, ends_at');
+    if (error || !Array.isArray(data)) return [];
+
+    const now = Date.now();
+    return data.map((c) => {
+      const startsAt = c.starts_at ? new Date(c.starts_at as string).getTime() : null;
+      const endsAt = c.ends_at ? new Date(c.ends_at as string).getTime() : null;
+      const inSchedule =
+        (startsAt === null || (Number.isFinite(startsAt) && startsAt <= now)) &&
+        (endsAt === null || (Number.isFinite(endsAt) && endsAt > now));
+      return {
+        code: c.code as string,
+        type: c.discount_type as Coupon['type'],
+        value: Number(c.value ?? 0),
+        minSubtotal: Number(c.min_subtotal ?? 0),
+        maxDiscount: c.max_discount == null ? undefined : Number(c.max_discount),
+        description: (c.description as string) ?? '',
+        active: Boolean(c.is_active) && inSchedule,
+      };
+    });
   } catch {
-    return demoCoupons;
+    // A failed coupon lookup must not silently revive demo or expired codes.
+    return [];
   }
 }
 
 export async function POST(request: NextRequest) {
   try {
+    const declaredLength = Number(request.headers.get('content-length'));
+    if (Number.isFinite(declaredLength) && declaredLength > 64 * 1024) {
+      return NextResponse.json({ error: 'Order request is too large.' }, { status: 413 });
+    }
+
+    const adminClient = createSupabaseAdminClient();
     const user = await getSessionUser();
-    if (supabaseConfigured && !user) {
+    if ((supabaseConfigured || adminClient) && !user) {
       return NextResponse.json({ error: 'Sign in required.' }, { status: 401 });
     }
 
-    const body = (await request.json()) as CheckoutBody;
-    if (!body?.restaurantId || !Array.isArray(body.items) || body.items.length === 0) {
-      return NextResponse.json({ error: 'Empty order.' }, { status: 400 });
+    const rawBody: unknown = await request.json().catch(() => null);
+    if (!isRecord(rawBody)) return NextResponse.json({ error: 'Invalid order request.' }, { status: 400 });
+    const body = rawBody as unknown as CheckoutBody;
+    if (
+      typeof body.restaurantId !== 'string' ||
+      body.restaurantId.length > 120 ||
+      !Array.isArray(body.items) ||
+      body.items.length === 0 ||
+      body.items.length > MAX_ORDER_LINES
+    ) {
+      return NextResponse.json({ error: 'Invalid order items.' }, { status: 400 });
     }
     if (!MODES.has(body.mode) || !DELIVERY_OPTIONS.has(body.deliveryOption) || !PAYMENT_METHODS.has(body.paymentMethod)) {
       return NextResponse.json({ error: 'Invalid order options.' }, { status: 400 });
     }
-    if (body.mode === 'pickup' && body.deliveryOption !== 'pickup') {
-      return NextResponse.json({ error: 'Pickup orders must use the pickup option.' }, { status: 400 });
+    if ((body.mode === 'pickup') !== (body.deliveryOption === 'pickup')) {
+      return NextResponse.json({ error: 'Choose matching pickup or delivery options.' }, { status: 400 });
     }
+    if (body.couponCode !== undefined && typeof body.couponCode !== 'string') {
+      return NextResponse.json({ error: 'Invalid coupon code.' }, { status: 400 });
+    }
+
     let scheduledFor: string | null = null;
     if (body.deliveryOption === 'scheduled') {
-      const parsed = new Date(body.scheduledFor ?? '');
-      if (!body.scheduledFor || Number.isNaN(parsed.getTime()) || parsed.getTime() < Date.now() - 60_000) {
+      const parsed = new Date(typeof body.scheduledFor === 'string' ? body.scheduledFor : '');
+      if (
+        typeof body.scheduledFor !== 'string' ||
+        body.scheduledFor.length > 100 ||
+        Number.isNaN(parsed.getTime()) ||
+        parsed.getTime() < Date.now() - 60_000
+      ) {
         return NextResponse.json({ error: 'Choose a valid scheduled time.' }, { status: 400 });
       }
       scheduledFor = parsed.toISOString();
     }
 
+    const recipientInput: Record<string, unknown> = isRecord(body.recipient)
+      ? body.recipient
+      : ({} as Record<string, unknown>);
     const recipient = {
-      name: cleanText(body.recipient?.name, 120),
-      phone: cleanText(body.recipient?.phone, 40),
-      address: cleanText(body.recipient?.address, 300),
-      building: cleanText(body.recipient?.building, 120),
-      instructions: cleanText(body.recipient?.instructions, 300),
+      name: cleanText(recipientInput.name, 120),
+      phone: cleanText(recipientInput.phone, 40),
+      address: cleanText(recipientInput.address, 300),
+      building: cleanText(recipientInput.building, 120),
+      instructions: cleanText(recipientInput.instructions, 300),
     };
-    if (!recipient.name || !recipient.phone) {
-      return NextResponse.json({ error: 'Recipient name and phone are required.' }, { status: 400 });
+    if (!recipient.name || !recipient.phone || (body.mode === 'delivery' && !recipient.address)) {
+      return NextResponse.json({ error: 'Recipient name, phone and delivery address are required.' }, { status: 400 });
     }
 
-    // ---- Server-side pricing: never trust client totals -----------------
-    const { data: catalog } = await getRestaurants();
-    const restaurant = catalog.find((r) => r.id === body.restaurantId);
-    if (!restaurant) return NextResponse.json({ error: 'Restaurant not found.' }, { status: 404 });
+    // ---- Server-side pricing: use the active database row only -----------
+    const admin = adminClient;
+    if (!admin) {
+      return NextResponse.json(
+        { error: 'Order persistence is not configured (SUPABASE_SERVICE_ROLE_KEY missing).' },
+        { status: 503 },
+      );
+    }
+    if (!RESTAURANT_ID_PATTERN.test(body.restaurantId)) {
+      return NextResponse.json({ error: 'Restaurant not found.' }, { status: 404 });
+    }
 
-    const lines = body.items.map((item) => {
-      const dish = restaurant.menu.find((m) => m.id === item.itemId);
-      if (!dish) throw new Error(`Unknown item: ${item.itemId}`);
-      const options = (item.optionSelections ?? []).map((sel) => {
-        const group = (dish.optionGroups ?? []).find(
-          (g) => (sel.groupId && g.id === sel.groupId) || (sel.groupName && g.name === sel.groupName),
-        );
-        const choice = group?.choices.find(
-          (c) => (sel.choiceId && c.id === sel.choiceId) || (sel.choiceName && c.name === sel.choiceName),
-        );
-        return {
-          groupName: group?.name ?? sel.groupName ?? '',
-          choiceName: choice?.name ?? sel.choiceName ?? '',
-          price: choice?.price ?? 0,
-        };
-      });
-      const unitPrice = dish.price + options.reduce((s, o) => s + o.price, 0);
-      return {
-        lineId: `line-${item.itemId}-${Math.random().toString(36).slice(2, 7)}`,
-        restaurantId: restaurant.id,
-        restaurantName: restaurant.name,
-        itemId: dish.id,
-        name: dish.name,
-        image: dish.image,
-        quantity: Math.max(1, Math.min(99, Number(item.quantity) || 1)),
-        unitPrice: Math.round(unitPrice * 100) / 100,
-        options,
-        note: item.note?.slice(0, 300) || undefined,
-      };
-    });
+    const { data: restaurantRow, error: restaurantLookupError } = await admin
+      .from('restaurants')
+      .select('*')
+      .eq('id', body.restaurantId)
+      .eq('is_active', true)
+      .maybeSingle();
+    if (restaurantLookupError) {
+      return NextResponse.json({ error: 'Catalog is temporarily unavailable.' }, { status: 503 });
+    }
+    if (!restaurantRow) return NextResponse.json({ error: 'Restaurant not found or unavailable.' }, { status: 404 });
 
+    const restaurant = normalizeRestaurant(restaurantRow as unknown as Record<string, unknown>);
+    if (
+      !Number.isFinite(restaurant.deliveryFee) || restaurant.deliveryFee < 0 ||
+      !Number.isFinite(restaurant.minOrder) || restaurant.minOrder < 0
+    ) {
+      return NextResponse.json({ error: 'Restaurant pricing is not configured.' }, { status: 503 });
+    }
+
+    const lines = body.items.map((item) => buildLine(restaurant, item));
     const coupons = await resolveCoupons();
-    const requestedCode = (body.couponCode ?? '').toUpperCase();
+    const requestedCode = cleanText(body.couponCode, 64).toUpperCase();
     const coupon = coupons.find((c) => c.code === requestedCode && c.active) ?? null;
     if (requestedCode && !coupon) {
       return NextResponse.json({ error: 'That coupon code is not valid.' }, { status: 400 });
@@ -155,51 +271,15 @@ export async function POST(request: NextRequest) {
     }
 
     // ---- Persist the order ---------------------------------------------
-    const admin = createSupabaseAdminClient();
     const stripe = getStripe();
     const useStripe = Boolean(stripe) && body.paymentMethod !== 'cod';
+    const checkoutOrigin = useStripe ? getCheckoutOrigin(request) : null;
+    if (useStripe && !checkoutOrigin) {
+      return NextResponse.json({ error: 'Payment service is not configured.' }, { status: 503 });
+    }
     const paymentLabel =
       body.paymentMethod === 'cod' ? 'Cash on delivery' : useStripe ? 'Stripe Checkout' : 'Simulated payment';
-
-    if (!admin) {
-      return NextResponse.json(
-        { error: 'Order persistence is not configured (SUPABASE_SERVICE_ROLE_KEY missing).' },
-        { status: 503 },
-      );
-    }
-
-    // Keep the catalog FK satisfied even when the app runs on sample data.
-    let restaurantRowId: string | null = null;
-    const { data: existing } = await admin
-      .from('restaurants')
-      .select('id')
-      .eq('name', restaurant.name)
-      .limit(1)
-      .maybeSingle();
-    if (existing) {
-      restaurantRowId = existing.id as string;
-    } else {
-      const { data: created } = await admin
-        .from('restaurants')
-        .insert({
-          name: restaurant.name,
-          cuisine: restaurant.cuisine,
-          rating: restaurant.rating,
-          reviews: restaurant.reviews,
-          time: restaurant.time,
-          fee: restaurant.feeText,
-          minimum: restaurant.minText,
-          image: restaurant.image,
-          badge: restaurant.badge,
-          category: restaurant.category,
-          price: restaurant.price,
-          menu: restaurant.menu,
-        })
-        .select('id')
-        .single();
-      restaurantRowId = created?.id as string | null;
-    }
-    if (!restaurantRowId) return NextResponse.json({ error: 'Could not resolve restaurant.' }, { status: 500 });
+    const restaurantRowId = restaurant.id;
 
     const orderId = newOrderId();
     const now = new Date().toISOString();
@@ -232,32 +312,44 @@ export async function POST(request: NextRequest) {
       coupon_code: pricing.couponCode ?? null,
       eta_minutes: (restaurant.prepTimeMin ?? 20) + 15,
     });
-    if (orderError) return NextResponse.json({ error: orderError.message }, { status: 500 });
+    if (orderError) return NextResponse.json({ error: 'Unable to save your order.' }, { status: 500 });
 
-    await admin.from('order_items').insert(
-      lines.map((l) => ({
+    const { error: itemsError } = await admin.from('order_items').insert(
+      lines.map((line) => ({
         order_id: orderId,
-        menu_item_id: l.itemId,
-        name: l.name,
-        unit_price: l.unitPrice,
-        quantity: l.quantity,
-        options: l.options,
-        note: l.note ?? '',
+        menu_item_id: line.itemId,
+        name: line.name,
+        unit_price: line.unitPrice,
+        quantity: line.quantity,
+        options: line.options,
+        note: line.note ?? '',
       })),
     );
-    await admin.from('order_events').insert([
+    if (itemsError) {
+      await admin.from('orders').delete().eq('id', orderId);
+      return NextResponse.json({ error: 'Unable to save your order.' }, { status: 500 });
+    }
+
+    const { error: eventsError } = await admin.from('order_events').insert([
       { order_id: orderId, status: 'placed', note: 'Order received', actor: 'customer' },
       ...(useStripe
         ? []
         : [{ order_id: orderId, status: 'confirmed', note: `${paymentLabel} approved`, actor: 'customer' as const }]),
     ]);
+    if (eventsError) {
+      await admin.from('orders').delete().eq('id', orderId);
+      return NextResponse.json({ error: 'Unable to save your order.' }, { status: 500 });
+    }
 
     // ---- Stripe Checkout ------------------------------------------------
     if (useStripe && stripe) {
+      let session: Awaited<ReturnType<typeof stripe.checkout.sessions.create>> | null = null;
       try {
-        const origin = request.nextUrl.origin;
-        const summary = lines.map((l) => `${l.quantity}× ${l.name}`).join(', ').slice(0, 180);
-        const session = await stripe.checkout.sessions.create({
+        // This value is either the validated production APP_URL or a local
+        // development origin; it is never taken from a production Host header.
+        const origin = checkoutOrigin!;
+        const summary = lines.map((line) => `${line.quantity}× ${line.name}`).join(', ').slice(0, 180);
+        session = await stripe.checkout.sessions.create({
           mode: 'payment',
           line_items: [
             {
@@ -276,20 +368,29 @@ export async function POST(request: NextRequest) {
           cancel_url: `${origin}/checkout?canceled=1`,
           client_reference_id: orderId,
           metadata: { order_id: orderId },
-          // Charges inherit PaymentIntent metadata — keeps refunds traceable.
           payment_intent_data: { metadata: { order_id: orderId } },
         });
-        await admin.from('orders').update({ stripe_session_id: session.id }).eq('id', orderId);
-        return NextResponse.json({ url: session.url });
-      } catch (err) {
+
+        if (!session.url) throw new Error('Checkout URL missing');
+        const { data: linked, error: linkError } = await admin
+          .from('orders')
+          .update({ stripe_session_id: session.id })
+          .eq('id', orderId)
+          .eq('status', 'placed')
+          .eq('payment_status', 'pending')
+          .select('id');
+        if (linkError || !linked?.length) throw new Error('Could not link checkout session');
+
+        return NextResponse.json({ url: session.url }, { headers: { 'Cache-Control': 'no-store' } });
+      } catch {
+        if (session) await stripe.checkout.sessions.expire(session.id).catch(() => undefined);
         await admin
           .from('orders')
-          .update({ payment_status: 'failed', status: 'cancelled' })
-          .eq('id', orderId);
-        return NextResponse.json(
-          { error: `Stripe error: ${err instanceof Error ? err.message : 'unknown'}` },
-          { status: 502 },
-        );
+          .update({ payment_status: 'failed', status: 'cancelled', updated_at: new Date().toISOString() })
+          .eq('id', orderId)
+          .eq('status', 'placed')
+          .eq('payment_status', 'pending');
+        return NextResponse.json({ error: 'Payment service is temporarily unavailable.' }, { status: 502 });
       }
     }
 
@@ -316,22 +417,27 @@ export async function POST(request: NextRequest) {
       remote: true,
       paymentStatus: body.paymentMethod === 'cod' ? 'pending' : 'simulated',
     };
-    return NextResponse.json({ order });
-  } catch (err) {
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Invalid request.' }, { status: 400 });
+    return NextResponse.json({ order }, { headers: { 'Cache-Control': 'private, no-store' } });
+  } catch (error) {
+    if (error instanceof InvalidOrderError) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+    return NextResponse.json({ error: 'Unable to place your order.' }, { status: 500 });
   }
 }
 
 export async function GET() {
   const user = await getSessionUser();
-  if (!user) return NextResponse.json({ orders: [] });
+  if (!user) return NextResponse.json({ orders: [] }, { headers: { 'Cache-Control': 'private, no-store' } });
   const admin = createSupabaseAdminClient();
-  if (!admin) return NextResponse.json({ orders: [] });
+  if (!admin) return NextResponse.json({ orders: [] }, { headers: { 'Cache-Control': 'private, no-store' } });
   const { data } = await admin
     .from('orders')
     .select('*, order_items(*), order_events(*)')
     .eq('customer_id', user.id)
     .order('created_at', { ascending: false })
     .limit(25);
-  return NextResponse.json({ orders: (data ?? []).map((row) => mapOrderRow(row as never)) });
+  return NextResponse.json({ orders: (data ?? []).map((row) => mapOrderRow(row as never)) }, {
+    headers: { 'Cache-Control': 'private, no-store' },
+  });
 }

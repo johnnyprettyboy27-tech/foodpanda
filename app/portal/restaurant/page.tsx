@@ -170,28 +170,36 @@ export default function RestaurantPortal() {
                   <b>{money(order.pricing.total)}</b>
                   <small>{order.payment.label}</small>
                 </div>
-                {order.rejectionReason && <p className="coupon-bad">Rejected: {order.rejectionReason}</p>}
+                {order.remote ? (
+                  <p className="fine-print">Server-backed orders are read-only here until authenticated staff APIs are available.</p>
+                ) : (
+                  <>
+                    {order.rejectionReason && <p className="coupon-bad">Rejected: {order.rejectionReason}</p>}
+                    <div className="action-row">
+                      {['placed', 'confirmed'].includes(order.status) && (
+                        <>
+                          <button className="primary" onClick={() => advanceOrder(order.id, 'accept')}>
+                            <Check size={15} /> Accept
+                          </button>
+                          <button className="secondary-btn danger" onClick={() => setRejecting(order.id)}>
+                            <X size={15} /> Reject
+                          </button>
+                        </>
+                      )}
+                      {order.status === 'accepted' && (
+                        <button className="primary" onClick={() => advanceOrder(order.id, 'start_prepare')}>
+                          <ChefHat size={15} /> Start preparing
+                        </button>
+                      )}
+                      {order.status === 'preparing' && (
+                        <button className="primary" onClick={() => advanceOrder(order.id, 'ready')}>
+                          <UtensilsCrossed size={15} /> Mark as ready
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
                 <div className="action-row">
-                  {['placed', 'confirmed'].includes(order.status) && (
-                    <>
-                      <button className="primary" onClick={() => advanceOrder(order.id, 'accept')}>
-                        <Check size={15} /> Accept
-                      </button>
-                      <button className="secondary-btn danger" onClick={() => setRejecting(order.id)}>
-                        <X size={15} /> Reject
-                      </button>
-                    </>
-                  )}
-                  {order.status === 'accepted' && (
-                    <button className="primary" onClick={() => advanceOrder(order.id, 'start_prepare')}>
-                      <ChefHat size={15} /> Start preparing
-                    </button>
-                  )}
-                  {order.status === 'preparing' && (
-                    <button className="primary" onClick={() => advanceOrder(order.id, 'ready')}>
-                      <UtensilsCrossed size={15} /> Mark as ready
-                    </button>
-                  )}
                   <button className="secondary-btn" onClick={() => setReceipt(order.id)}>
                     <Printer size={15} /> Receipt
                   </button>
@@ -358,7 +366,7 @@ export default function RestaurantPortal() {
               <X />
             </button>
             <h2>Reject order {rejecting}?</h2>
-            <p>The customer is refunded automatically. Choose a reason:</p>
+            <p>This demo records the rejection locally; no real payment or refund is processed. Choose a reason:</p>
             {REJECT_REASONS.map((reason) => (
               <label key={reason} className="opt-choice">
                 <input

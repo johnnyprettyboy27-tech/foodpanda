@@ -1,4 +1,5 @@
 // Auth helpers and remote-order mapping (Supabase `orders` rows <-> app Order).
+import 'server-only';
 import type { User } from '@supabase/supabase-js';
 import { createSupabaseServerClient } from './supabase/server';
 import type { CartLine, Order, OrderStatus, TimelineEntry } from './types';
@@ -108,6 +109,7 @@ export function mapOrderRow(row: OrderRow): Order {
     rejectionReason: row.rejection_reason ?? undefined,
     remote: true,
     paymentStatus: row.payment_status,
+    refunded: row.payment_status === 'refunded',
     paidAt: row.paid_at ?? undefined,
   };
 }

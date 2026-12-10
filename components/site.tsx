@@ -20,7 +20,7 @@ import {
 import { useMarketplace } from '../lib/store';
 import { computePricing, money } from '../lib/format';
 import { createSupabaseBrowserClient } from '../lib/supabase/client';
-import { supabaseConfigured } from '../lib/supabase/config';
+import { supabaseConfigured } from '../lib/supabase/public-config';
 
 export function AnnouncementBar() {
   return (

@@ -101,7 +101,7 @@ export type Order = {
   rejectionReason?: string;
   reviewed?: boolean;
   refunded?: boolean;
-  /** Persisted server-side (Supabase) — status changes sync over the API. */
+  /** Persisted server-side (Supabase); only customer cancellations sync from this demo UI. */
   remote?: boolean;
   paymentStatus?: string;
   paidAt?: string;

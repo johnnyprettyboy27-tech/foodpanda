@@ -1,7 +1,8 @@
 // Server Supabase client bound to the caller's session cookies (RLS applies).
+import 'server-only';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
-import { supabaseAnonKey, supabaseConfigured, supabaseUrl } from './config';
+import { supabaseAnonKey, supabaseConfigured, supabaseUrl } from './public-config';
 
 export async function createSupabaseServerClient() {
   if (!supabaseConfigured) return null;

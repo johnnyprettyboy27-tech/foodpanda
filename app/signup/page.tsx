@@ -6,12 +6,18 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Loader2, UserPlus } from 'lucide-react';
 import { SiteFooter, SiteHeader } from '../../components/site';
 import { createSupabaseBrowserClient } from '../../lib/supabase/client';
-import { supabaseConfigured } from '../../lib/supabase/config';
+import { supabaseConfigured } from '../../lib/supabase/public-config';
 
-// Only allow internal return paths — never redirect off-site after auth.
+// Only allow normalized same-origin paths — never redirect off-site after auth.
 function safeNext(raw: string | null): string {
-  if (raw && raw.startsWith('/') && !raw.startsWith('//') && !raw.includes('://')) return raw;
-  return '/';
+  if (!raw?.startsWith('/')) return '/';
+  try {
+    const target = new URL(raw, 'https://local.invalid');
+    if (target.origin !== 'https://local.invalid') return '/';
+    return `${target.pathname}${target.search}${target.hash}`;
+  } catch {
+    return '/';
+  }
 }
 
 function SignupForm() {
@@ -81,9 +87,11 @@ function SignupForm() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
-              minLength={6}
+              minLength={12}
+              maxLength={128}
               autoComplete="new-password"
             />
+            <small className="fine-print">Use at least 12 characters. We’ll send a verification email before sign-in.</small>
           </label>
           {error && <p className="coupon-bad">{error}</p>}
           {message && <p className="coupon-ok">{message}</p>}
