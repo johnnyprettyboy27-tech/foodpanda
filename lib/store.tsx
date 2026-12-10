@@ -100,6 +100,7 @@ const initialState = (): MarketplaceState => ({
 
 type Actions = {
   addToCart: (line: Omit<CartLine, 'lineId'>) => { ok: boolean; message?: string };
+  importOrder: (order: Order) => void;
   updateQuantity: (lineId: string, delta: number) => void;
   updateNote: (lineId: string, note: string) => void;
   removeLine: (lineId: string) => void;
@@ -260,29 +261,29 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     const now = new Date();
     const created = now.toISOString();
     const confirmed = new Date(now.getTime() + 1500).toISOString();
-    let createdOrder!: Order;
+    const id = `GF-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+    const createdOrder: Order = {
+      id,
+      createdAt: created,
+      restaurantId: input.restaurantId,
+      restaurantName: input.restaurantName,
+      restaurantImage: input.restaurantImage,
+      lines: [],
+      mode: input.mode,
+      deliveryOption: input.deliveryOption,
+      scheduledFor: input.scheduledFor,
+      recipient: input.recipient,
+      payment: input.payment,
+      pricing: input.pricing,
+      status: 'confirmed',
+      timeline: [
+        { status: 'placed', at: created, note: 'Order received' },
+        { status: 'confirmed', at: confirmed, note: `${input.payment.label} approved` },
+      ],
+      etaMinutes: input.etaMinutes,
+    };
     setState((prev) => {
-      const id = `GF-${prev.counter + 1}`;
-      createdOrder = {
-        id,
-        createdAt: created,
-        restaurantId: input.restaurantId,
-        restaurantName: input.restaurantName,
-        restaurantImage: input.restaurantImage,
-        lines: prev.cart,
-        mode: input.mode,
-        deliveryOption: input.deliveryOption,
-        scheduledFor: input.scheduledFor,
-        recipient: input.recipient,
-        payment: input.payment,
-        pricing: input.pricing,
-        status: 'confirmed',
-        timeline: [
-          { status: 'placed', at: created, note: 'Order received' },
-          { status: 'confirmed', at: confirmed, note: `${input.payment.label} approved` },
-        ],
-        etaMinutes: input.etaMinutes,
-      };
+      createdOrder.lines = prev.cart;
       return {
         ...prev,
         orders: [createdOrder, ...prev.orders],
@@ -294,6 +295,40 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     });
     return createdOrder;
   }, []);
+
+  const syncStateRef = useRef<Map<string, string>>(new Map());
+
+  const importOrder = useCallback<Actions['importOrder']>((order) => {
+    syncStateRef.current.set(order.id, `${order.status}|${order.timeline.length}`);
+    setState((prev) => {
+      const existing = prev.orders.find((o) => o.id === order.id);
+      if (existing && existing.timeline.length > order.timeline.length) return prev;
+      return { ...prev, orders: [order, ...prev.orders.filter((o) => o.id !== order.id)] };
+    });
+  }, []);
+
+  // Keep the server-side order of record in step with demo transitions made in
+  // the portals/tracking page. Imports and initial hydration never sync back.
+  useEffect(() => {
+    if (!hydrated) return;
+    for (const order of state.orders) {
+      const signature = `${order.status}|${order.timeline.length}`;
+      const previous = syncStateRef.current.get(order.id);
+      if (previous === undefined) {
+        syncStateRef.current.set(order.id, signature);
+        continue;
+      }
+      if (previous === signature) continue;
+      syncStateRef.current.set(order.id, signature);
+      if (!order.remote) continue;
+      const last = order.timeline[order.timeline.length - 1];
+      void fetch(`/api/orders/${order.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: order.status, note: last?.note ?? '' }),
+      }).catch(() => undefined);
+    }
+  }, [state.orders, hydrated]);
 
   const advanceOrder = useCallback<Actions['advanceOrder']>((orderId, action, options) => {
     setState((prev) => {
@@ -590,6 +625,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       hydrated,
       partners: partnerState,
       addToCart,
+      importOrder,
       updateQuantity,
       updateNote,
       removeLine,
@@ -615,6 +651,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       hydrated,
       partnerState,
       addToCart,
+      importOrder,
       updateQuantity,
       updateNote,
       removeLine,

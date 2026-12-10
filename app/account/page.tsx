@@ -1,7 +1,7 @@
 'use client';
 // Customer account — profile, addresses, payment methods, order history,
 // favourites, reviews and coupons (design doc §3.8).
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMarketplace } from '../../lib/store';
+import { createSupabaseBrowserClient } from '../../lib/supabase/client';
 import { SiteFooter, SiteHeader } from '../../components/site';
 import { StatusChip } from '../../components/ui';
 import { formatDateTime, money } from '../../lib/format';
@@ -41,8 +42,30 @@ export default function AccountPage() {
     coupons,
     resetDemo,
     hydrated,
+    importOrder,
   } = useMarketplace();
   const [tab, setTab] = useState<Tab>('Orders');
+
+  // Merge server-side order history (Supabase) into the local view.
+  useEffect(() => {
+    const supabase = createSupabaseBrowserClient();
+    if (!supabase) return;
+    let active = true;
+    supabase.auth.getUser().then(({ data }) => {
+      if (!active || !data.user) return;
+      fetch('/api/orders')
+        .then((res) => res.json())
+        .then((payload) => {
+          if (!active || !Array.isArray(payload.orders)) return;
+          payload.orders.forEach((o: Parameters<typeof importOrder>[0]) => importOrder(o));
+        })
+        .catch(() => undefined);
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [notice, setNotice] = useState('');
   const [reviewFor, setReviewFor] = useState<string | null>(null);
   const [reviewRating, setReviewRating] = useState(5);

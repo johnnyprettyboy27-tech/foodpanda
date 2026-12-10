@@ -1,7 +1,7 @@
 'use client';
 // Shared site chrome: announcement bar, navigation header (with bag drawer and
 // location modal) and the marketplace footer from the design doc §3.2.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 import { useMarketplace } from '../lib/store';
 import { computePricing, money } from '../lib/format';
+import { createSupabaseBrowserClient } from '../lib/supabase/client';
+import { supabaseConfigured } from '../lib/supabase/config';
 
 export function AnnouncementBar() {
   return (
@@ -40,6 +42,38 @@ export function SiteHeader() {
   const [query, setQuery] = useState('');
   const [address, setAddress] = useState(addresses[0]?.address ?? 'Singapore');
   const [lang, setLang] = useState('EN');
+  const [authName, setAuthName] = useState<string | null>(null);
+
+  // Real Supabase session (null in demo mode or when signed out).
+  useEffect(() => {
+    const supabase = createSupabaseBrowserClient();
+    if (!supabase) return;
+    let active = true;
+    const load = (fullName?: string | null) => {
+      setAuthName(fullName ?? null);
+    };
+    supabase.auth.getUser().then(({ data }) => {
+      if (!active) return;
+      const user = data.user;
+      load(user ? ((user.user_metadata?.full_name as string) || user.email || 'Account') : null);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user;
+      load(user ? ((user.user_metadata?.full_name as string) || user.email || 'Account') : null);
+    });
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, []);
+
+  const signOut = async () => {
+    const supabase = createSupabaseBrowserClient();
+    if (supabase) await supabase.auth.signOut();
+    setAuthName(null);
+    router.push('/');
+    router.refresh();
+  };
 
   const count = cart.reduce((s, l) => s + l.quantity, 0);
   const restaurantId = cart[0]?.restaurantId;
@@ -92,12 +126,31 @@ export function SiteHeader() {
               </select>
               <ChevronDown size={13} />
             </label>
-            <Link className="nav-link" href="/account">
-              {hydrated ? profile.name.split(' ')[0] : 'Log in'}
-            </Link>
-            <Link className="signup" href="/account">
-              Sign up
-            </Link>
+            {supabaseConfigured ? (
+              authName ? (
+                <>
+                  <Link className="nav-link" href="/account">
+                    {authName}
+                  </Link>
+                  <button className="nav-link" onClick={signOut}>
+                    Sign out
+                  </button>
+                </>
+              ) : (
+                <>
+                  <Link className="nav-link" href="/login">
+                    Log in
+                  </Link>
+                  <Link className="signup" href="/signup">
+                    Sign up
+                  </Link>
+                </>
+              )
+            ) : (
+              <Link className="nav-link" href="/account">
+                {hydrated ? profile.name.split(' ')[0] : 'Account'}
+              </Link>
+            )}
             <span className="nav-divider short" />
             <button
               className="bag-button"

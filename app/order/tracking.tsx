@@ -20,6 +20,7 @@ import { useMarketplace, type AdvanceAction } from '../../lib/store';
 import { SiteFooter, SiteHeader } from '../../components/site';
 import { OrderTimeline, StatusChip } from '../../components/ui';
 import { formatClock, formatDateTime, money } from '../../lib/format';
+import type { Order } from '../../lib/types';
 
 const NEXT_ACTION: Record<string, AdvanceAction | null> = {
   placed: 'confirm',
@@ -34,11 +35,52 @@ const NEXT_ACTION: Record<string, AdvanceAction | null> = {
   cancelled: null,
 };
 
-export default function OrderTracking({ orderId }: { orderId: string }) {
+export default function OrderTracking({ orderId, remoteOrder }: { orderId: string; remoteOrder: Order | null }) {
   const router = useRouter();
-  const { orders, advanceOrder, addToCart, hydrated, resetDemo } = useMarketplace();
+  const { orders, advanceOrder, addToCart, hydrated, resetDemo, importOrder } = useMarketplace();
   const [now, setNow] = useState(Date.now());
   const [notice, setNotice] = useState('');
+  const [verifying, setVerifying] = useState(false);
+
+  // Hydrate the local demo state with the server-side order of record.
+  useEffect(() => {
+    if (hydrated && remoteOrder && !orders.some((o) => o.id === remoteOrder.id)) {
+      importOrder(remoteOrder);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrated, remoteOrder]);
+
+  // After a Stripe redirect, poll the server until the payment lands.
+  useEffect(() => {
+    if (!hydrated) return;
+    const sessionId = new URLSearchParams(window.location.search).get('session_id');
+    if (!sessionId) return;
+    let tries = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setVerifying(true);
+    const tick = async () => {
+      tries += 1;
+      try {
+        const res = await fetch('/api/orders');
+        const data = await res.json();
+        const match = (data.orders ?? []).find((o: Order) => o.id === orderId);
+        if (match) importOrder(match);
+        if (match?.paymentStatus === 'paid' || tries >= 5) {
+          setVerifying(false);
+          return;
+        }
+      } catch {
+        // ignore and retry
+      }
+      if (tries < 5) timer = setTimeout(tick, 2000);
+      else setVerifying(false);
+    };
+    void tick();
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrated]);
 
   // Live clock for the ETA countdown.
   useEffect(() => {
@@ -132,6 +174,11 @@ export default function OrderTracking({ orderId }: { orderId: string }) {
             <p>
               Placed {formatDateTime(order.createdAt)} · {order.restaurantName} ·{' '}
               <StatusChip status={order.status} />
+              {verifying && <span className="st-chip st-placed">Verifying payment…</span>}
+              {!verifying && order.paymentStatus === 'paid' && <span className="st-chip st-ready">Paid · Stripe</span>}
+              {!verifying && order.paymentStatus === 'simulated' && (
+                <span className="st-chip st-placed">Simulated payment</span>
+              )}
             </p>
           </section>
 
