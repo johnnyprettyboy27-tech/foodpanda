@@ -391,3 +391,24 @@
 .warn-banner{background:#fff2e2;color:#a3520b;border-radius:9px;padding:13px 17px;font-size:12px;font-weight:600;margin-bottom:20px}
 .coupon-ok{color:#187a42;font-size:11px;font-weight:700}
 @media(max-width:700px){.auth-shell{padding:34px 16px 50px}.auth-card{padding:28px 22px}}
+
+/* ---- popular dishes (homepage) ---- */
+.popular-section{padding:26px 0 6px}
+.dish-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:22px 19px;margin-top:25px}
+.dish-card{display:flex;flex-direction:column;min-width:0;background:#fff;border:1px solid var(--line);border-radius:11px;overflow:hidden;transition:.2s}
+.dish-card:hover{border-color:#f0a6c5;box-shadow:0 10px 26px #d70c6214;transform:translateY(-2px)}
+.dish-card>a{display:block;height:150px;overflow:hidden;background:#f4efed}
+.dish-card img{display:block;width:100%;height:100%;object-fit:cover;transition:transform .3s}
+.dish-card:hover img{transform:scale(1.045)}
+.dish-info{display:flex;flex-direction:column;gap:5px;padding:13px 15px 15px}
+.dish-info b{font-family:'Plus Jakarta Sans',sans-serif;font-size:13.5px;letter-spacing:-.3px}
+.dish-info small{display:flex;align-items:center;gap:4px;font-size:10.5px;color:#8c898a;min-width:0}
+.dish-info small a{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dish-info small a:hover{color:var(--pink)}
+.dish-info small svg{color:#f9ac42;flex-shrink:0}
+.dish-row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:auto;padding-top:9px}
+.dish-row strong{font-size:13px}
+.dish-row button{border:0;background:var(--pale);color:var(--pink);font-weight:800;font-size:11px;border-radius:6px;padding:8px 13px;display:flex;align-items:center;gap:6px;transition:.15s;white-space:nowrap}
+.dish-row button:hover{background:var(--pink);color:#fff}
+@media(max-width:1000px){.dish-grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:700px){.dish-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px}.dish-card>a{height:120px}.dish-info{padding:11px 12px 12px}.dish-info b{font-size:12px}.dish-row button{padding:7px 10px}.dish-row button svg{width:13px}}
