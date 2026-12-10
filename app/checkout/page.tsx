@@ -115,6 +115,13 @@ export default function CheckoutPage() {
         }),
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        // Session expired mid-checkout — send the user back to sign in rather
+        // than silently downgrading to a local simulated order.
+        setProcessing(false);
+        router.push('/login?next=/checkout');
+        return;
+      }
       if (res.ok && data.url) {
         window.location.href = data.url;
         return;

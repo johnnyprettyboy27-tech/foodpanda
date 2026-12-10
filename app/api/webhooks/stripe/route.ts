@@ -63,15 +63,35 @@ export async function POST(request: NextRequest) {
     }
     case 'charge.refunded': {
       const charge = event.data.object;
-      const orderId = charge.metadata?.order_id ?? '';
+      // Only settle full refunds; partial refunds leave the order as-is.
+      if (!charge.refunded) break;
+      let orderId = charge.metadata?.order_id ?? '';
+      if (!orderId && charge.payment_intent) {
+        // Older sessions: charges may not carry metadata — resolve via the
+        // Checkout session that created this payment intent.
+        try {
+          const piId = typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent.id;
+          const sessions = await stripe.checkout.sessions.list({ payment_intent: piId, limit: 1 });
+          orderId = sessions.data[0]?.metadata?.order_id ?? sessions.data[0]?.client_reference_id ?? '';
+        } catch {
+          orderId = '';
+        }
+      }
       if (orderId) {
-        await admin.from('orders').update({ payment_status: 'refunded' }).eq('id', orderId);
-        await admin.from('order_events').insert({
-          order_id: orderId,
-          status: 'cancelled',
-          note: 'Payment refunded via Stripe',
-          actor: 'admin',
-        });
+        const { data } = await admin
+          .from('orders')
+          .update({ payment_status: 'refunded' })
+          .eq('id', orderId)
+          .neq('payment_status', 'refunded')
+          .select('id');
+        if (data && data.length) {
+          await admin.from('order_events').insert({
+            order_id: orderId,
+            status: 'cancelled',
+            note: 'Payment refunded via Stripe',
+            actor: 'admin',
+          });
+        }
       }
       break;
     }

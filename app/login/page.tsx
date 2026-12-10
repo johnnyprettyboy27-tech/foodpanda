@@ -8,10 +8,16 @@ import { SiteFooter, SiteHeader } from '../../components/site';
 import { createSupabaseBrowserClient } from '../../lib/supabase/client';
 import { supabaseConfigured } from '../../lib/supabase/config';
 
+// Only allow internal return paths — never redirect off-site after auth.
+function safeNext(raw: string | null): string {
+  if (raw && raw.startsWith('/') && !raw.startsWith('//') && !raw.includes('://')) return raw;
+  return '/';
+}
+
 function LoginForm() {
   const router = useRouter();
   const params = useSearchParams();
-  const next = params.get('next') || '/';
+  const next = safeNext(params.get('next'));
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');

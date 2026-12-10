@@ -33,7 +33,15 @@ type CheckoutBody = {
 };
 
 function newOrderId() {
-  return `GF-${Math.floor(10000 + Math.random() * 90000)}`;
+  return `GF-${Math.random().toString(36).slice(2, 9).toUpperCase()}`;
+}
+
+const PAYMENT_METHODS = new Set(['card', 'wallet', 'cod']);
+const MODES = new Set(['delivery', 'pickup']);
+const DELIVERY_OPTIONS = new Set(['standard', 'scheduled', 'pickup']);
+
+function cleanText(value: unknown, max: number): string {
+  return typeof value === 'string' ? value.trim().slice(0, max) : '';
 }
 
 async function resolveCoupons(): Promise<Coupon[]> {
@@ -66,6 +74,31 @@ export async function POST(request: NextRequest) {
     const body = (await request.json()) as CheckoutBody;
     if (!body?.restaurantId || !Array.isArray(body.items) || body.items.length === 0) {
       return NextResponse.json({ error: 'Empty order.' }, { status: 400 });
+    }
+    if (!MODES.has(body.mode) || !DELIVERY_OPTIONS.has(body.deliveryOption) || !PAYMENT_METHODS.has(body.paymentMethod)) {
+      return NextResponse.json({ error: 'Invalid order options.' }, { status: 400 });
+    }
+    if (body.mode === 'pickup' && body.deliveryOption !== 'pickup') {
+      return NextResponse.json({ error: 'Pickup orders must use the pickup option.' }, { status: 400 });
+    }
+    let scheduledFor: string | null = null;
+    if (body.deliveryOption === 'scheduled') {
+      const parsed = new Date(body.scheduledFor ?? '');
+      if (!body.scheduledFor || Number.isNaN(parsed.getTime()) || parsed.getTime() < Date.now() - 60_000) {
+        return NextResponse.json({ error: 'Choose a valid scheduled time.' }, { status: 400 });
+      }
+      scheduledFor = parsed.toISOString();
+    }
+
+    const recipient = {
+      name: cleanText(body.recipient?.name, 120),
+      phone: cleanText(body.recipient?.phone, 40),
+      address: cleanText(body.recipient?.address, 300),
+      building: cleanText(body.recipient?.building, 120),
+      instructions: cleanText(body.recipient?.instructions, 300),
+    };
+    if (!recipient.name || !recipient.phone) {
+      return NextResponse.json({ error: 'Recipient name and phone are required.' }, { status: 400 });
     }
 
     // ---- Server-side pricing: never trust client totals -----------------
@@ -181,12 +214,12 @@ export async function POST(request: NextRequest) {
       status,
       fulfillment_mode: body.mode,
       delivery_option: body.deliveryOption,
-      scheduled_for: body.scheduledFor ?? null,
-      recipient_name: body.recipient.name,
-      recipient_phone: body.recipient.phone,
-      delivery_address: body.mode === 'pickup' ? restaurant.address ?? 'Pickup' : body.recipient.address,
-      building: body.recipient.building,
-      delivery_instructions: body.recipient.instructions,
+      scheduled_for: scheduledFor,
+      recipient_name: recipient.name,
+      recipient_phone: recipient.phone,
+      delivery_address: body.mode === 'pickup' ? restaurant.address ?? 'Pickup' : recipient.address,
+      building: recipient.building,
+      delivery_instructions: recipient.instructions,
       payment_method: body.paymentMethod,
       payment_label: paymentLabel,
       payment_status: useStripe ? 'pending' : body.paymentMethod === 'cod' ? 'pending' : 'simulated',
@@ -243,6 +276,8 @@ export async function POST(request: NextRequest) {
           cancel_url: `${origin}/checkout?canceled=1`,
           client_reference_id: orderId,
           metadata: { order_id: orderId },
+          // Charges inherit PaymentIntent metadata — keeps refunds traceable.
+          payment_intent_data: { metadata: { order_id: orderId } },
         });
         await admin.from('orders').update({ stripe_session_id: session.id }).eq('id', orderId);
         return NextResponse.json({ url: session.url });
@@ -268,8 +303,8 @@ export async function POST(request: NextRequest) {
       lines,
       mode: body.mode,
       deliveryOption: body.deliveryOption,
-      scheduledFor: body.scheduledFor,
-      recipient: body.recipient,
+      scheduledFor: scheduledFor ?? undefined,
+      recipient,
       payment: { method: body.paymentMethod, label: paymentLabel },
       pricing,
       status,
