@@ -131,7 +131,7 @@ export default function AccountPage() {
                       <small>
                         {order.id} · {formatDateTime(order.createdAt)} ·{' '}
                         {order.lines.reduce((s, l) => s + l.quantity, 0)} items · {money(order.pricing.total)}
-                        {order.refunded ? ' · Refunded' : ''}
+                        {order.refunded ? ` · ${order.remote ? 'Refunded' : 'Simulated refund'}` : ''}
                       </small>
                       <p className="order-items">
                         {order.lines.map((l) => `${l.quantity}× ${l.name}`).join(' · ')}

@@ -556,23 +556,99 @@ export const DEFAULT_HOURS: RestaurantSettings['hours'] = [
   { day: 'Sunday', open: '11:00', close: '21:00' },
 ];
 
-// UI metadata layer (categories, popular flags, customization groups) keyed by
-// restaurant + item name. The catalog DB stores core fields; when its items
-// match the demo pack we decorate them with this metadata for richer pages.
-const demoMenuMeta = new Map<string, { category: string; popular?: boolean; optionGroups?: MenuItem['optionGroups'] }>(
+// Display-only metadata for catalog rows. Never use demo prices, option groups,
+// or extra items to complete a database menu used for checkout.
+const demoMenuMeta = new Map<string, { category: string; popular?: boolean }>(
   restaurants.flatMap((r) =>
-    r.menu.map((m) => [`${r.name}::${m.name}`, { category: m.category, popular: m.popular, optionGroups: m.optionGroups }] as const),
+    r.menu.map((m) => [`${r.name}::${m.name}`, { category: m.category, popular: m.popular }] as const),
   ),
 );
 
-// Convert raw rows (Supabase `restaurants` table or legacy demo shapes) into the app model.
-// Items missing from a database row are completed from the demo pack so the
-// browsing experience stays consistent whether the catalog comes from the
-// database or the built-in sample data (demo rows are left untouched).
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteNonNegative(value: unknown): number | null {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null;
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount >= 0 ? amount : null;
+}
+
+function parseCatalogAmount(value: unknown, fallback: unknown): number {
+  const candidate = value ?? fallback;
+  if (typeof candidate === 'number') return Number.isFinite(candidate) && candidate >= 0 ? candidate : Number.NaN;
+  if (typeof candidate !== 'string' || candidate.trim() === '') return Number.NaN;
+  const text = candidate.trim();
+  if (/^(free(?:\s+delivery)?|no\s+charge|no\s+minimum|none)$/i.test(text)) return 0;
+  const match = text.replace(/,/g, '').match(/[+-]?\d+(?:\.\d+)?/);
+  if (!match) return Number.NaN;
+  const amount = Number(match[0]);
+  return Number.isFinite(amount) && amount >= 0 ? amount : Number.NaN;
+}
+
+function normalizeOptionGroups(value: unknown): OptionGroup[] | null {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 20) return null;
+
+  const result: OptionGroup[] = [];
+  const groupIds = new Set<string>();
+  for (const rawGroup of value) {
+    if (!isRecord(rawGroup)) return null;
+    const id = typeof rawGroup.id === 'string' ? rawGroup.id.trim() : '';
+    const name = typeof rawGroup.name === 'string' ? rawGroup.name.trim() : '';
+    const type = rawGroup.type;
+    if (!id || !name || (type !== 'single' && type !== 'multi') || !Array.isArray(rawGroup.choices) || rawGroup.choices.length > 100) {
+      return null;
+    }
+    if (groupIds.has(id)) return null;
+    groupIds.add(id);
+    if (rawGroup.required !== undefined && typeof rawGroup.required !== 'boolean') return null;
+
+    const choices: OptionGroup['choices'] = [];
+    const choiceIds = new Set<string>();
+    for (const rawChoice of rawGroup.choices) {
+      if (!isRecord(rawChoice)) return null;
+      const choiceId = typeof rawChoice.id === 'string' ? rawChoice.id.trim() : '';
+      const choiceName = typeof rawChoice.name === 'string' ? rawChoice.name.trim() : '';
+      const price = finiteNonNegative(rawChoice.price);
+      if (!choiceId || !choiceName || price === null || choiceIds.has(choiceId)) return null;
+      choiceIds.add(choiceId);
+      choices.push({ id: choiceId, name: choiceName, price });
+    }
+    if (rawGroup.required === true && choices.length === 0) return null;
+    result.push({ id, name, type, required: rawGroup.required === true, choices });
+  }
+  return result;
+}
+
+// Normalize a database row without filling priced fields from the demo pack.
+// Invalid menu rows are omitted so the order API can never price them at zero.
 export function normalizeRestaurant(raw: Record<string, unknown>): Restaurant {
-  const menuRaw = Array.isArray(raw.menu) ? (raw.menu as Record<string, unknown>[]) : [];
+  const menuRaw = Array.isArray(raw.menu) ? raw.menu : [];
   const feeText = String(raw.fee ?? raw.feeText ?? '');
   const minText = String(raw.minimum ?? raw.minText ?? '');
+  const menu: MenuItem[] = menuRaw.flatMap((rawItem, index) => {
+    if (!isRecord(rawItem)) return [];
+    const name = typeof rawItem.name === 'string' ? rawItem.name.trim() : '';
+    const id = typeof rawItem.id === 'string' && rawItem.id.trim() ? rawItem.id.trim() : slug(name || `item-${index}`);
+    const price = finiteNonNegative(rawItem.price);
+    const optionGroups = normalizeOptionGroups(rawItem.optionGroups);
+    if (!name || price === null || optionGroups === null) return [];
+
+    const meta = demoMenuMeta.get(`${String(raw.name ?? '')}::${name}`);
+    return [{
+      id,
+      name,
+      description: typeof rawItem.description === 'string' ? rawItem.description : '',
+      price,
+      image: typeof rawItem.image === 'string' ? rawItem.image : IMG.burger,
+      category: typeof rawItem.category === 'string' ? rawItem.category : meta?.category ?? 'Menu',
+      popular: rawItem.popular === undefined ? Boolean(meta?.popular) : rawItem.popular === true,
+      available: rawItem.available === undefined ? true : rawItem.available === true,
+      optionGroups: optionGroups.length ? optionGroups : undefined,
+    }];
+  });
+
   return {
     id: String(raw.id ?? slug(String(raw.name ?? 'restaurant'))),
     name: String(raw.name ?? 'Restaurant'),
@@ -582,8 +658,8 @@ export function normalizeRestaurant(raw: Record<string, unknown>): Restaurant {
     time: String(raw.time ?? '25–35 min'),
     feeText: feeText || 'Free delivery',
     minText: minText || 'No minimum',
-    deliveryFee: parseNumber((raw.deliveryFee ?? feeText) as string | number, 2.99),
-    minOrder: parseNumber((raw.minOrder ?? minText) as string | number, 10),
+    deliveryFee: parseCatalogAmount(raw.deliveryFee, raw.fee ?? raw.feeText),
+    minOrder: parseCatalogAmount(raw.minOrder, raw.minimum ?? raw.minText),
     image: String(raw.image ?? IMG.burger),
     badge: String(raw.badge ?? ''),
     category: String(raw.category ?? 'All'),
@@ -592,26 +668,7 @@ export function normalizeRestaurant(raw: Record<string, unknown>): Restaurant {
     hours: raw.hours ? String(raw.hours) : 'Daily · 11:00 – 22:00',
     address: raw.address ? String(raw.address) : 'Singapore',
     prepTimeMin: Number(raw.prepTimeMin ?? parseNumber(raw.time as string, 25)),
-    menu: (() => {
-      const normalized: MenuItem[] = menuRaw.map((m, i) => {
-        const meta = demoMenuMeta.get(`${String(raw.name ?? '')}::${String(m.name ?? '')}`);
-        return {
-          id: String(m.id ?? slug(String(m.name ?? `item-${i}`))),
-          name: String(m.name ?? 'Item'),
-          description: String(m.description ?? ''),
-          price: Number(m.price ?? 0),
-          image: String(m.image ?? IMG.burger),
-          category: String(m.category ?? meta?.category ?? 'Menu'),
-          popular: m.popular === undefined ? Boolean(meta?.popular) : Boolean(m.popular),
-          available: m.available === undefined ? true : Boolean(m.available),
-          optionGroups: (m.optionGroups as MenuItem['optionGroups']) ?? meta?.optionGroups,
-        };
-      });
-      const demo = restaurants.find((r) => r.name === String(raw.name ?? ''));
-      const have = new Set(normalized.map((m) => m.id));
-      const extras = (demo?.menu ?? []).filter((m) => !have.has(m.id));
-      return [...normalized, ...extras];
-    })(),
+    menu,
   };
 }
 

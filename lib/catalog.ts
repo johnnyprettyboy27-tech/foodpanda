@@ -12,9 +12,16 @@ export async function getRestaurants(): Promise<{ data: Restaurant[]; source: 'd
       next: { revalidate: 60 },
     });
     if (!res.ok) throw new Error('Catalog unavailable');
-    const rows = await res.json();
+    const rows: unknown = await res.json();
     if (!Array.isArray(rows) || !rows.length) return { data: restaurants, source: 'demo' };
-    return { data: rows.map(normalizeRestaurant), source: 'database' };
+    const data = rows
+      .filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null && !Array.isArray(row))
+      .map(normalizeRestaurant)
+      .filter((restaurant) =>
+        Number.isFinite(restaurant.deliveryFee) && restaurant.deliveryFee >= 0 &&
+        Number.isFinite(restaurant.minOrder) && restaurant.minOrder >= 0,
+      );
+    return { data, source: 'database' };
   } catch {
     return { data: restaurants, source: 'demo' };
   }

@@ -26,7 +26,11 @@ export default function HelpPage() {
           come later.
         </p>
         <h3>How do refunds work?</h3>
-        <p>Cancelled orders are refunded automatically to the original payment method where supported.</p>
+        <p>
+          Cancelling an order does not itself issue a real refund. Demo-only refund markers are labeled as simulated;
+          server-backed orders show “Refunded” only after the payment provider confirms it. Contact support if you need
+          help with a paid order.
+        </p>
         <h3>How do I register my restaurant or become a delivery partner?</h3>
         <p>
           Use the <a href="/portal/restaurant">restaurant portal</a> or the <a href="/portal/delivery">delivery app</a>{' '}

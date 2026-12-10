@@ -119,7 +119,11 @@ type Actions = {
     pricing: Order['pricing'];
     etaMinutes: number;
   }) => Order;
-  advanceOrder: (orderId: string, action: AdvanceAction, options?: { reason?: string }) => void;
+  advanceOrder: (
+    orderId: string,
+    action: AdvanceAction,
+    options?: { reason?: string; remoteCancellationConfirmed?: boolean },
+  ) => void;
   addReview: (restaurantId: string, rating: number, text: string) => void;
   saveAddress: (address: SavedAddress) => void;
   removeAddress: (id: string) => void;
@@ -296,44 +300,15 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     return createdOrder;
   }, []);
 
-  const syncStateRef = useRef<Map<string, string>>(new Map());
-
   const importOrder = useCallback<Actions['importOrder']>((order) => {
-    syncStateRef.current.set(order.id, `${order.status}|${order.timeline.length}`);
-    setState((prev) => {
-      const existing = prev.orders.find((o) => o.id === order.id);
-      if (existing && existing.timeline.length > order.timeline.length) return prev;
-      return { ...prev, orders: [order, ...prev.orders.filter((o) => o.id !== order.id)] };
-    });
+    setState((prev) => ({ ...prev, orders: [order, ...prev.orders.filter((o) => o.id !== order.id)] }));
   }, []);
-
-  // Keep the server-side order of record in step with demo transitions made in
-  // the portals/tracking page. Imports and initial hydration never sync back.
-  useEffect(() => {
-    if (!hydrated) return;
-    for (const order of state.orders) {
-      const signature = `${order.status}|${order.timeline.length}`;
-      const previous = syncStateRef.current.get(order.id);
-      if (previous === undefined) {
-        syncStateRef.current.set(order.id, signature);
-        continue;
-      }
-      if (previous === signature) continue;
-      syncStateRef.current.set(order.id, signature);
-      if (!order.remote) continue;
-      const last = order.timeline[order.timeline.length - 1];
-      void fetch(`/api/orders/${order.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: order.status, note: last?.note ?? '' }),
-      }).catch(() => undefined);
-    }
-  }, [state.orders, hydrated]);
 
   const advanceOrder = useCallback<Actions['advanceOrder']>((orderId, action, options) => {
     setState((prev) => {
       const order = prev.orders.find((o) => o.id === orderId);
       if (!order) return prev;
+      if (order.remote && !(action === 'cancel' && options?.remoteCancellationConfirmed)) return prev;
       const now = new Date().toISOString();
 
       // Refunds don't change the lifecycle status; they flag the order and log.
@@ -466,7 +441,6 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         case 'cancel':
           if (['placed', 'confirmed', 'accepted'].includes(order.status)) {
             push('cancelled', 'Cancelled by customer');
-            if (order.payment.method !== 'cod') refunded = true;
             actor = 'customer';
             auditLabel = 'Order cancelled';
           }

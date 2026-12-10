@@ -9,10 +9,14 @@ import { SiteFooter, SiteHeader } from '../../components/site';
 import { computePricing, money } from '../../lib/format';
 import { restaurants as demoRestaurants } from '../../lib/data';
 import { createSupabaseBrowserClient } from '../../lib/supabase/client';
-import { stripePublishableKey, supabaseConfigured } from '../../lib/supabase/config';
+import { supabaseConfigured } from '../../lib/supabase/public-config';
 
-const paymentsReal = Boolean(stripePublishableKey);
-
+type CheckoutConfig = {
+  demoMode: boolean;
+  orderServiceAvailable: boolean;
+  stripeEnabled: boolean;
+  stripeUnavailable: boolean;
+};
 type DeliveryOption = 'standard' | 'scheduled' | 'pickup';
 type PaymentMethod = 'card' | 'wallet' | 'cod';
 
@@ -22,16 +26,46 @@ export default function CheckoutPage() {
     useMarketplace();
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
   const [canceled, setCanceled] = useState(false);
+  const [checkoutConfig, setCheckoutConfig] = useState<CheckoutConfig | null>(null);
+  const [configError, setConfigError] = useState('');
+  const [submissionError, setSubmissionError] = useState('');
 
   useEffect(() => {
+    let active = true;
     const params = new URLSearchParams(window.location.search);
     if (params.get('canceled')) setCanceled(true);
+
+    void fetch('/api/checkout/config', { cache: 'no-store' })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Checkout configuration unavailable');
+        const payload: unknown = await response.json();
+        if (
+          typeof payload !== 'object' || payload === null ||
+          typeof (payload as CheckoutConfig).demoMode !== 'boolean' ||
+          typeof (payload as CheckoutConfig).orderServiceAvailable !== 'boolean' ||
+          typeof (payload as CheckoutConfig).stripeEnabled !== 'boolean' ||
+          typeof (payload as CheckoutConfig).stripeUnavailable !== 'boolean'
+        ) {
+          throw new Error('Invalid checkout configuration');
+        }
+        if (active) setCheckoutConfig(payload as CheckoutConfig);
+      })
+      .catch(() => {
+        if (!active) return;
+        setCheckoutConfig({ demoMode: false, orderServiceAvailable: false, stripeEnabled: false, stripeUnavailable: false });
+        setConfigError('Checkout configuration could not be verified. Orders are disabled until the service is available.');
+      });
+
     const supabase = createSupabaseBrowserClient();
     if (!supabase) {
       setSignedIn(false);
-      return;
+    } else {
+      void supabase.auth.getUser()
+        .then(({ data }) => { if (active) setSignedIn(Boolean(data.user)); })
+        .catch(() => { if (active) setSignedIn(false); });
     }
-    supabase.auth.getUser().then(({ data }) => setSignedIn(Boolean(data.user)));
+
+    return () => { active = false; };
   }, []);
 
   const restaurantId = cart[0]?.restaurantId;
@@ -65,20 +99,44 @@ export default function CheckoutPage() {
   );
 
   const etaMinutes = (restaurant?.prepTimeMin ?? 20) + 15;
-  const paymentLabel =
-    method === 'card'
-      ? `${cardNumber.trim().startsWith('5') ? 'Mastercard' : 'Visa'} •••• ${cardNumber.replace(/\s/g, '').slice(-4) || '0000'}`
-      : method === 'wallet'
-        ? 'Digital wallet'
-        : 'Cash on delivery';
+  const isStripeCheckout = checkoutConfig?.stripeEnabled === true && method !== 'cod';
+  const stripePaymentBlocked = checkoutConfig?.stripeUnavailable === true && method !== 'cod';
+  const paymentLabel = isStripeCheckout
+    ? 'Stripe Checkout'
+    : stripePaymentBlocked
+      ? 'Stripe checkout unavailable'
+      : method === 'card'
+        ? `${cardNumber.trim().startsWith('5') ? 'Mastercard' : 'Visa'} •••• ${cardNumber.replace(/\s/g, '').slice(-4) || '0000'}`
+        : method === 'wallet'
+          ? 'Digital wallet'
+          : 'Cash on delivery';
 
   const missing =
     !recipientName.trim() ||
     !phone.trim() ||
     (!address.trim() && option !== 'pickup') ||
-    (method === 'card' && (!cardNumber.trim() || !cardName.trim() || !cardExpiry.trim() || !cardCvc.trim()));
+    (method === 'card' && !checkoutConfig?.stripeEnabled && !checkoutConfig?.stripeUnavailable && (!cardNumber.trim() || !cardName.trim() || !cardExpiry.trim() || !cardCvc.trim()));
+  const checkoutReady = Boolean(
+    checkoutConfig &&
+      (checkoutConfig.demoMode || checkoutConfig.orderServiceAvailable) &&
+      !stripePaymentBlocked,
+  );
 
   const placeIt = async () => {
+    setSubmissionError('');
+    if (!checkoutConfig) {
+      setSubmissionError('Checkout mode could not be verified. Please refresh and try again.');
+      return;
+    }
+    if (!checkoutConfig.demoMode && !checkoutConfig.orderServiceAvailable) {
+      setSubmissionError('Order service is not configured. Your order was not placed.');
+      return;
+    }
+    if (checkoutConfig.stripeUnavailable && method !== 'cod') {
+      setSubmissionError('Stripe checkout is unavailable because its redirect origin is not configured. Choose cash on delivery or try again later.');
+      return;
+    }
+
     setProcessing(true);
     const recipient = {
       name: recipientName.trim(),
@@ -87,8 +145,25 @@ export default function CheckoutPage() {
       building: option === 'pickup' ? '' : building.trim(),
       instructions: option === 'pickup' ? '' : instructions.trim(),
     };
-    // Real path: server re-prices the order and (when configured) redirects to
-    // Stripe Checkout. Falls back to the local simulated flow if unreachable.
+
+    if (checkoutConfig.demoMode) {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      const order = placeOrder({
+        restaurantId: restaurantId ?? '1',
+        restaurantName: cart[0]?.restaurantName ?? restaurant?.name ?? 'Restaurant',
+        restaurantImage: restaurant?.image ?? cart[0]?.image ?? '',
+        mode,
+        deliveryOption: option,
+        scheduledFor: option === 'scheduled' ? new Date(scheduledFor).toISOString() : undefined,
+        recipient,
+        payment: { method, label: paymentLabel },
+        pricing,
+        etaMinutes,
+      });
+      router.push(`/order/${order.id}`);
+      return;
+    }
+
     try {
       const res = await fetch('/api/orders', {
         method: 'POST',
@@ -116,39 +191,30 @@ export default function CheckoutPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401) {
-        // Session expired mid-checkout — send the user back to sign in rather
-        // than silently downgrading to a local simulated order.
         setProcessing(false);
         router.push('/login?next=/checkout');
         return;
       }
-      if (res.ok && data.url) {
+      if (!res.ok) {
+        setSubmissionError(typeof data.error === 'string' ? data.error : 'Order service unavailable. Your order was not placed.');
+        setProcessing(false);
+        return;
+      }
+      if (data.url && typeof data.url === 'string') {
         window.location.href = data.url;
         return;
       }
-      if (res.ok && data.order) {
+      if (data.order && typeof data.order.id === 'string') {
         importOrder(data.order);
         clearCart();
         router.push(`/order/${data.order.id}`);
         return;
       }
-      throw new Error(data.error ?? 'Order service unavailable');
+      setSubmissionError('Order service returned an unexpected response. Your order was not placed.');
+      setProcessing(false);
     } catch {
-      // Simulated payment authorization delay (local demo fallback).
-      await new Promise((resolve) => setTimeout(resolve, 900));
-      const order = placeOrder({
-        restaurantId: restaurantId ?? '1',
-        restaurantName: cart[0]?.restaurantName ?? restaurant?.name ?? 'Restaurant',
-        restaurantImage: restaurant?.image ?? cart[0]?.image ?? '',
-        mode,
-        deliveryOption: option,
-        scheduledFor: option === 'scheduled' ? new Date(scheduledFor).toISOString() : undefined,
-        recipient,
-        payment: { method, label: paymentLabel },
-        pricing,
-        etaMinutes,
-      });
-      router.push(`/order/${order.id}`);
+      setSubmissionError('Order service is unavailable. Your order was not placed. Please try again.');
+      setProcessing(false);
     }
   };
 
@@ -198,9 +264,13 @@ export default function CheckoutPage() {
             <h1>Checkout</h1>
             <p>
               Review your details, choose how you want your food, then confirm to place the order.
-              {paymentsReal
-                ? ' Card and wallet payments are processed securely by Stripe.'
-                : ' Payments are simulated in this demo.'}
+              {checkoutConfig?.stripeEnabled
+                ? ' Card and wallet payments are processed by Stripe Checkout.'
+                : checkoutConfig?.stripeUnavailable
+                  ? ' Stripe card and wallet payments are unavailable right now; cash on delivery remains available.'
+                  : checkoutConfig?.demoMode || checkoutConfig?.orderServiceAvailable
+                    ? ' Card and wallet payments are simulated in this environment.'
+                    : ' Checkout is temporarily unavailable.'}
             </p>
           </section>
           {canceled && (
@@ -324,7 +394,7 @@ export default function CheckoutPage() {
                     <span>Pay the courier</span>
                   </button>
                 </div>
-                {method === 'card' && (
+                {method === 'card' && !checkoutConfig?.stripeEnabled && !checkoutConfig?.stripeUnavailable && (
                   <div className="field-grid card-form">
                     <label className="field wide">
                       <span>Card number</span>
@@ -344,7 +414,15 @@ export default function CheckoutPage() {
                     </label>
                   </div>
                 )}
-                <p className="fine-print">Demo checkout — card details stay in your browser and are never sent anywhere.</p>
+                <p className="fine-print">
+                  {stripePaymentBlocked
+                    ? 'Card and wallet payments are unavailable. No order will be submitted unless you choose cash on delivery.'
+                    : checkoutConfig?.stripeEnabled && method !== 'cod'
+                      ? 'Payment details are entered on Stripe’s hosted checkout page; this site does not collect or store them.'
+                      : method === 'cod'
+                        ? 'Pay the courier in cash when your delivery arrives.'
+                        : 'This environment does not process card details. They stay in your browser and are never sent anywhere.'}
+                </p>
               </section>
             </div>
 
@@ -387,6 +465,13 @@ export default function CheckoutPage() {
                 <b>{money(pricing.total)}</b>
               </div>
               {!isOpen && <p className="coupon-bad">This restaurant is currently closed — ordering is paused.</p>}
+              {configError && <p className="coupon-bad">{configError}</p>}
+              {!configError && checkoutConfig && !checkoutConfig.demoMode && !checkoutConfig.orderServiceAvailable && (
+                <p className="coupon-bad">Order service is not configured. Your order cannot be placed.</p>
+              )}
+              {!configError && stripePaymentBlocked && (
+                <p className="coupon-bad">Stripe card and wallet checkout is unavailable. Choose cash on delivery.</p>
+              )}
               {supabaseConfigured && signedIn === false ? (
                 <div className="signin-gate">
                   <p>Sign in to place your order — your history and tracking live in your account.</p>
@@ -395,13 +480,13 @@ export default function CheckoutPage() {
                   </a>
                 </div>
               ) : (
-                <button className="primary wide" disabled={missing || !isOpen} onClick={() => setConfirmOpen(true)}>
+                <button className="primary wide" disabled={missing || !isOpen || !checkoutReady} onClick={() => setConfirmOpen(true)}>
                   Review &amp; place order <ArrowRight size={17} />
                 </button>
               )}
               {missing && <p className="fine-print">Complete the required fields above to continue.</p>}
-              {paymentsReal && method !== 'cod' && (
-                <p className="fine-print">Card and wallet payments are processed securely by Stripe.</p>
+              {checkoutConfig?.stripeEnabled && method !== 'cod' && (
+                <p className="fine-print">You will enter payment details on Stripe’s hosted checkout page.</p>
               )}
             </aside>
           </div>
@@ -415,8 +500,8 @@ export default function CheckoutPage() {
             {processing ? (
               <div className="processing">
                 <Loader2 size={38} className="spin" />
-                <h2>Confirming payment…</h2>
-                <p>Authorising {paymentLabel}. No real charge is made.</p>
+                <h2>{isStripeCheckout ? 'Opening Stripe Checkout…' : 'Placing your order…'}</h2>
+                <p>{checkoutConfig?.demoMode ? 'Demo mode: no real payment is taken.' : 'Please wait while we securely submit your order.'}</p>
               </div>
             ) : (
               <>
@@ -427,14 +512,24 @@ export default function CheckoutPage() {
                 <p>
                   You&apos;re about to order from <b>{cart[0]?.restaurantName}</b> for{' '}
                   <b>{money(pricing.total)}</b>
-                  {paymentsReal && method !== 'cod'
-                    ? " — you'll complete payment securely on Stripe's checkout page."
+                  {isStripeCheckout
+                    ? " — you'll complete payment on Stripe's hosted checkout page."
                     : ` via ${paymentLabel}.`}
                   {option === 'pickup' ? ' You will collect it at the restaurant.' : ' It will be delivered to '}
                   {option !== 'pickup' && <b>{address}</b>}.
                 </p>
-                <button className="primary wide" onClick={placeIt}>
-                  {paymentsReal && method !== 'cod' ? 'Pay with Stripe' : 'Confirm & pay'} {money(pricing.total)}
+                {submissionError && <p className="coupon-bad">{submissionError}</p>}
+                <button className="primary wide" onClick={() => void placeIt()} disabled={processing || !checkoutReady}>
+                  {stripePaymentBlocked
+                    ? 'Stripe checkout unavailable'
+                    : isStripeCheckout
+                      ? 'Continue to Stripe'
+                      : checkoutConfig?.demoMode
+                        ? 'Place demo order'
+                        : method === 'cod'
+                          ? 'Place order'
+                          : 'Place simulated order'}{' '}
+                  {money(pricing.total)}
                 </button>
                 <button className="clear" onClick={() => setConfirmOpen(false)} disabled={processing}>
                   Keep reviewing

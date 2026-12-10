@@ -136,17 +136,23 @@ export default function AdminPortal() {
                       <StatusChip status={o.status} />
                     </td>
                     <td>
-                      {o.refunded ? (
-                        <span className="st-chip st-delivered">Refunded</span>
+                      {o.remote ? (
+                        o.refunded ? (
+                          <span className="st-chip st-delivered">Refunded</span>
+                        ) : (
+                          <span className="fine-print">Server order · staff actions unavailable</span>
+                        )
+                      ) : o.refunded ? (
+                        <span className="st-chip st-delivered">Simulated refund</span>
                       ) : ['placed', 'confirmed', 'accepted', 'preparing', 'ready', 'assigned', 'picked_up', 'out_for_delivery'].includes(
                         o.status,
                       ) ? (
                         <button className="clear danger" onClick={() => advanceOrder(o.id, 'cancel')}>
-                          Cancel &amp; refund
+                          Cancel order
                         </button>
                       ) : ['delivered', 'cancelled'].includes(o.status) ? (
                         <button className="clear" onClick={() => advanceOrder(o.id, 'refund')}>
-                          Issue refund
+                          Simulate refund
                         </button>
                       ) : (
                         <span className="fine-print">—</span>
@@ -158,7 +164,7 @@ export default function AdminPortal() {
             </table>
           </div>
           <p className="fine-print">
-            Refunds are simulated. Production payment refunds run through the payment gateway with webhook confirmation.
+            Demo refunds are simulated. This portal does not initiate real refunds; server-backed orders show “Refunded” only after a full refund is confirmed by Stripe.
           </p>
         </section>
       )}
