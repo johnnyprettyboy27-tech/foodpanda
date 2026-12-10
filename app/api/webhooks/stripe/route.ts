@@ -3,7 +3,7 @@
 // with the signing secret in STRIPE_WEBHOOK_SECRET.
 import { NextResponse, type NextRequest } from 'next/server';
 import { createSupabaseAdminClient } from '../../../../lib/supabase/admin';
-import { getStripe, stripeWebhookSecret } from '../../../../lib/stripe';
+import { getStripe, settleOrderPaid, stripeWebhookSecret } from '../../../../lib/stripe';
 
 export const runtime = 'nodejs';
 
@@ -36,18 +36,7 @@ export async function POST(request: NextRequest) {
       const session = event.data.object;
       const orderId = session.metadata?.order_id ?? session.client_reference_id ?? '';
       if (orderId) {
-        const now = new Date().toISOString();
-        await admin
-          .from('orders')
-          .update({ payment_status: 'paid', paid_at: now, status: 'confirmed' })
-          .eq('id', orderId)
-          .eq('payment_status', 'pending');
-        await admin.from('order_events').insert({
-          order_id: orderId,
-          status: 'confirmed',
-          note: 'Stripe Checkout approved',
-          actor: 'system',
-        });
+        await settleOrderPaid(orderId, session.id);
       }
       break;
     }
@@ -55,17 +44,20 @@ export async function POST(request: NextRequest) {
       const session = event.data.object;
       const orderId = session.metadata?.order_id ?? session.client_reference_id ?? '';
       if (orderId) {
-        await admin
+        const { data } = await admin
           .from('orders')
           .update({ payment_status: 'failed', status: 'cancelled' })
           .eq('id', orderId)
-          .eq('payment_status', 'pending');
-        await admin.from('order_events').insert({
-          order_id: orderId,
-          status: 'cancelled',
-          note: 'Payment session expired',
-          actor: 'system',
-        });
+          .eq('payment_status', 'pending')
+          .select('id');
+        if (data && data.length) {
+          await admin.from('order_events').insert({
+            order_id: orderId,
+            status: 'cancelled',
+            note: 'Payment session expired',
+            actor: 'system',
+          });
+        }
       }
       break;
     }
